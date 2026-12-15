@@ -13,7 +13,6 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 
 use flate2::{write::GzEncoder, Compression};
-use reqwest::Client;
 use serde::Serialize;
 
 use crate::rosetta::CanonicalOffer;
@@ -128,26 +127,6 @@ pub fn compress_deltas_gzip(deltas: &[PriceDelta]) -> Result<Vec<u8>, std::io::E
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
     enc.write_all(&json_bytes)?;
     enc.finish()
-}
-
-/// Optional cloud Hub `/ingest` delta pusher — ONLY fires when HUB_PUSH_URL env var is set.
-pub async fn push_deltas_to_hub(client: &Client, hub_url: &str, token: Option<&str>, deltas: &[PriceDelta]) -> Result<u16, String> {
-    if deltas.is_empty() {
-        return Ok(204);
-    }
-    let gz = compress_deltas_gzip(deltas).map_err(|e| e.to_string())?;
-    let mut req = client
-        .post(hub_url)
-        .header("Content-Type", "application/json")
-        .header("Content-Encoding", "gzip")
-        .body(gz);
-    if let Some(tok) = token {
-        if !tok.is_empty() {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    Ok(resp.status().as_u16())
 }
 
 #[cfg(test)]

@@ -625,7 +625,7 @@ function renderAll() {{
 
   const rssPerBook = SNAP.books_count > 0 ? (SNAP.peak_rss_mib / SNAP.books_count).toFixed(2) : '0';
   document.getElementById('kpi-bar').innerHTML = [
-    ['Live Rust Books', SNAP.books_count, '15 shared engines', 'ok'],
+    ['Live Rust Books', SNAP.books_count, '18 shared engines', 'ok'],
     ['Total Live Offers', SNAP.total_offers_all_books.toLocaleString(), `${{SNAP.market_families_discovered}} market families`, 'ok'],
     ['Married Offers', SNAP.married_offers_count.toLocaleString(), `${{SNAP.shared_events_count.toLocaleString()}} shared events`, 'gold'],
     ['Live $ Liquidity', SNAP.total_limit_quotes.toLocaleString(), 'Exchanges w/ depth', 'cyan'],

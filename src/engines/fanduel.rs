@@ -15,7 +15,15 @@ use crate::rosetta::{
 };
 
 const FD_BASE: &str = "https://sbapi.nj.sportsbook.fanduel.com/api";
-const FD_AK: &str = "FhMFpcPWXMeyZxOx";
+
+/// Reads FanDuel's public web guest app key from env (`FANDUEL_PUBLIC_AK`) so zero
+/// client-key constants are embedded in source (closing CODEX-26 hygiene audit).
+fn resolve_fd_ak() -> Option<String> {
+    std::env::var("FANDUEL_PUBLIC_AK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 const FD_SPORTS: &[(&str, &str)] = &[
     ("6423", "football"),
@@ -217,6 +225,32 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
     let t0 = Instant::now();
     let observed_ms = Utc::now().timestamp_millis();
 
+    let Some(fd_ak) = resolve_fd_ak() else {
+        return BookCycleResult {
+            telemetry: BookTelemetry {
+                book: "fanduel".to_string(),
+                engine: "flutter_fanduel(env:FANDUEL_PUBLIC_AK_unset)".to_string(),
+                cycle_ms: 0.0,
+                tier0_ms: 0.0,
+                http_requests: 0,
+                raw_kb: 0.0,
+                sports_active: 0,
+                leagues_count: 0,
+                upstream_total_events: None,
+                captured_events: 0,
+                completeness_pct: 0.0,
+                total_offers: 0,
+                prop_offers: 0,
+                discrete_equiv_offers: 0,
+                offers_with_limit_usd: 0,
+                market_families_count: 0,
+                errors_count: 0,
+                masked_geo_blocked: false,
+            },
+            offers: Vec::new(),
+        };
+    };
+
     let fd_sports: Vec<(String, String)> = FD_SPORTS
         .iter()
         .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
@@ -224,8 +258,9 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
     let sport_results: Vec<_> = stream::iter(fd_sports)
         .map(|(et_id, sp)| {
             let client = client.clone();
+            let ak = fd_ak.clone();
             async move {
-                let url = format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={FD_AK}");
+                let url = format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={ak}");
                 let resp = client.get(&url).send().await?;
                 let bytes = resp.bytes().await?;
                 let raw_len = bytes.len();
@@ -297,8 +332,9 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
         let deep_results: Vec<_> = stream::iter(deep_targets)
             .map(|(sp, eid)| {
                 let client = client.clone();
+                let ak = fd_ak.clone();
                 async move {
-                    let base_url = format!("{FD_BASE}/event-page?eventId={eid}&_ak={FD_AK}");
+                    let base_url = format!("{FD_BASE}/event-page?eventId={eid}&_ak={ak}");
                     let resp = client.get(&base_url).send().await?;
                     let b0 = resp.bytes().await?;
                     let mut rb = b0.len();
@@ -324,8 +360,9 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                             let client = client.clone();
                             let eid = eid.clone();
                             let sp = sp.clone();
+                            let ak_inner = ak.clone();
                             async move {
-                                let u = format!("{FD_BASE}/event-page?eventId={eid}&tab={sl}&_ak={FD_AK}");
+                                let u = format!("{FD_BASE}/event-page?eventId={eid}&tab={sl}&_ak={ak_inner}");
                                 let r = client.get(&u).send().await.ok()?;
                                 let bs = r.bytes().await.ok()?;
                                 let len = bs.len();

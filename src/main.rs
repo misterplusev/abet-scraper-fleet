@@ -2,6 +2,7 @@ mod delta;
 mod engines;
 mod explorer_server;
 mod explorer_ui;
+mod hub_push;
 mod matrix;
 mod rosetta;
 
@@ -14,19 +15,23 @@ use chrono::Utc;
 use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-use crate::delta::{push_deltas_to_hub, DeltaTracker};
+use crate::delta::DeltaTracker;
 use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
+use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher};
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
+    betr_au::scrape_betr_au,
     bovada::scrape_bovada,
     build_http2_client,
     fanduel::scrape_fanduel,
+    fliff::scrape_fliff,
     kalshi::scrape_kalshi,
     kambi::{scrape_kambi_skin, KAMBI_VERIFIED_SKINS},
     matchbook::scrape_matchbook,
+    novig::scrape_novig,
     openbet_cms::{scrape_entain_cms, ENTAIN_CMS_BRANDS},
     openbet_gateway::{scrape_openbet_gateway, OPENBET_GATEWAY_BRANDS},
     polymarket::scrape_polymarket,
@@ -68,7 +73,7 @@ struct OnceProofSummary {
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
     let mut handles = Vec::with_capacity(
-        11 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len(),
+        14 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len(),
     );
     {
         let c = client.clone();
@@ -113,6 +118,18 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
     {
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_prizepicks(&c, 450).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_novig(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_fliff(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_betr_au(&c).await }));
     }
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
@@ -182,7 +199,7 @@ async fn cmd_once(out_dir: PathBuf) {
     let explorer_snap = build_explorer_snapshot(
         summary.generated_at.clone(),
         summary.runtime.clone(),
-        "ONCE_PROOF_36_BOOKS".to_string(),
+        "ONCE_PROOF_39_BOOKS".to_string(),
         summary.peak_rss_mib,
         summary.total_wall_ms,
         summary.telemetry.clone(),
@@ -438,6 +455,48 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         }));
     }
 
+    // Zero-sleep back-to-back Novig REST CLOB loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_novig(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Fliff loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_fliff(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Betr AU loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_betr_au(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
     // Polite single-pass PrizePicks soak actor (honors 20s cache TTL & RateLimit: 0!)
     {
         let c = client.clone();
@@ -523,58 +582,48 @@ async fn main() {
 /// Every book runs its OWN zero-sleep async loop and immediately pushes deltas over an `mpsc` channel
 /// so fast books (BetOnline 240ms, BetOpenly 300ms, Kalshi 500ms, FanDuel 800ms) NEVER wait on slower books!
 async fn run_cloud_actor_daemon() {
-    use tokio::sync::mpsc;
-
-    let hub_url = std::env::var("HUB_PUSH_URL").ok().filter(|s| !s.trim().is_empty());
-    let hub_tok = std::env::var("HUB_PUSH_TOKEN").ok();
+    let hub_cfg = HubPushConfig::from_env().map(Arc::new);
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
 
-    let total_books = 11 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len();
+    let total_books = 14 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 15 shared engines, port={port}, hub_push={})...",
-        hub_url.is_some()
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 18 shared engines, port={port}, hub_push={})...",
+        hub_cfg.is_some()
     );
 
     let client = build_http2_client();
     let tracker = Arc::new(Mutex::new(DeltaTracker::default()));
     let store = Arc::new(Mutex::new(LiveFleetStore::default()));
-    let (tx, mut rx) = mpsc::channel::<Vec<crate::delta::PriceDelta>>(256);
     let started_at = Instant::now();
 
-    // Non-blocking Hub Delta Pusher actor (consumes mpsc immediately as each book finishes!)
-    {
-        let c = client.clone();
-        let hub_url_c = hub_url.clone();
-        let hub_tok_c = hub_tok.clone();
-        tokio::spawn(async move {
-            while let Some(batch) = rx.recv().await {
-                if let Some(ref url) = hub_url_c {
-                    let _ = push_deltas_to_hub(&c, url, hub_tok_c.as_deref(), &batch).await;
-                }
-            }
-        });
-    }
-
-    // Spawn 36 completely independent cloud book actors (ZERO barrier sync!)
+    // Spawn 39 completely independent cloud book actors with per-venue explicit-identity Hub WAL ACK!
     macro_rules! spawn_actor {
         ($c_ident:ident, $call:expr) => {{
             let $c_ident = client.clone();
             let tr = tracker.clone();
             let st = store.clone();
-            let tx_c = tx.clone();
+            let hcfg = hub_cfg.clone();
             tokio::spawn(async move {
+                let mut pub_state = HubVenuePublisher::default();
                 loop {
                     let res = $call.await;
-                    let deltas = tr.lock().unwrap().ingest(&res.offers);
+                    let _ = tr.lock().unwrap().ingest(&res.offers);
+                    let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+                    let bk = res.telemetry.book.clone();
+                    if let Some(ref cfg) = hcfg {
+                        if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
+                            if cfg.is_allowed(&bk, &batch.bookmaker) {
+                                if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
+                                    pub_state.commit_ack(batch);
+                                }
+                            }
+                        }
+                    }
                     {
                         let mut s = st.lock().unwrap();
-                        let bk = res.telemetry.book.clone();
                         *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
                         s.telemetry_by_book.insert(bk.clone(), res.telemetry);
                         s.offers_by_book.insert(bk, res.offers);
-                    }
-                    if !deltas.is_empty() {
-                        let _ = tx_c.try_send(deltas);
                     }
                 }
             });
@@ -591,25 +640,24 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_bovada(&c));
     spawn_actor!(c, scrape_smarkets(&c));
     spawn_actor!(c, scrape_underdog(&c));
-    // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts)
+    spawn_actor!(c, scrape_novig(&c));
+    spawn_actor!(c, scrape_fliff(&c));
+    spawn_actor!(c, scrape_betr_au(&c));
+    // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
     {
         let c = client.clone();
         let tr = tracker.clone();
         let st = store.clone();
-        let tx_c = tx.clone();
         tokio::spawn(async move {
             loop {
                 let res = scrape_prizepicks(&c, 1000).await;
-                let deltas = tr.lock().unwrap().ingest(&res.offers);
+                let _ = tr.lock().unwrap().ingest(&res.offers);
                 {
                     let mut s = st.lock().unwrap();
                     let bk = res.telemetry.book.clone();
                     *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
                     s.telemetry_by_book.insert(bk.clone(), res.telemetry);
                     s.offers_by_book.insert(bk, res.offers);
-                }
-                if !deltas.is_empty() {
-                    let _ = tx_c.try_send(deltas);
                 }
                 tokio::time::sleep(Duration::from_secs(35)).await;
             }
