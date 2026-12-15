@@ -9,7 +9,7 @@
 //!   - When `HUB_PUSH_URL` is configured in cloud daemon mode, compresses changed deltas with gzip
 //!     and POSTs non-blocking to our 16 GB HF Rust Hub `/ingest`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 
 use flate2::{write::GzEncoder, Compression};
@@ -21,6 +21,11 @@ use crate::rosetta::CanonicalOffer;
 #[derive(Debug, Clone, Serialize)]
 pub struct PriceDelta {
     pub book: String,
+    pub sport: String,
+    pub event_name: String,
+    pub market_family: String,
+    pub subject: String,
+    pub predicate: String,
     pub canonical_offer_key: String,
     pub prev_decimal: Option<f64>,
     pub new_decimal: f64,
@@ -38,6 +43,8 @@ pub struct DeltaTracker {
     pub total_major_limit_deltas: usize,
     pub total_limit_raise_steam_signals: usize,
     pub total_compressed_delta_bytes: usize,
+    pub recent_deltas: VecDeque<PriceDelta>,
+    pub recent_steam: VecDeque<PriceDelta>,
 }
 
 impl DeltaTracker {
@@ -76,8 +83,13 @@ impl DeltaTracker {
                             self.total_limit_raise_steam_signals += 1;
                         }
                         self.state.insert(key, (o.price_decimal, o.limit_usd));
-                        changed.push(PriceDelta {
+                        let delta = PriceDelta {
                             book: o.book.clone(),
+                            sport: o.sport.clone(),
+                            event_name: o.event_name.clone(),
+                            market_family: o.canonical_market_family.clone(),
+                            subject: o.subject.clone(),
+                            predicate: o.canonical_predicate.clone(),
                             canonical_offer_key: o.canonical_offer_key(),
                             prev_decimal: Some(prev_dec),
                             new_decimal: o.price_decimal,
@@ -85,7 +97,18 @@ impl DeltaTracker {
                             new_limit_usd: o.limit_usd,
                             limit_raised_odds_shortened: limit_steam,
                             observed_at_ms: o.observed_at_ms,
-                        });
+                        };
+                        self.recent_deltas.push_front(delta.clone());
+                        if self.recent_deltas.len() > 200 {
+                            self.recent_deltas.pop_back();
+                        }
+                        if limit_steam {
+                            self.recent_steam.push_front(delta.clone());
+                            if self.recent_steam.len() > 100 {
+                                self.recent_steam.pop_back();
+                            }
+                        }
+                        changed.push(delta);
                     }
                 }
             }

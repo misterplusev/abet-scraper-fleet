@@ -1,5 +1,7 @@
 mod delta;
 mod engines;
+mod explorer_server;
+mod explorer_ui;
 mod matrix;
 mod rosetta;
 
@@ -13,6 +15,8 @@ use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 use crate::delta::{push_deltas_to_hub, DeltaTracker};
+use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
+use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::engines::{
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
@@ -28,7 +32,7 @@ use crate::engines::{
     underdog::scrape_underdog,
     BookCycleResult, BookTelemetry,
 };
-use crate::matrix::{reconcile_books, ReconcileReport};
+use crate::matrix::reconcile_books;
 use crate::rosetta::CanonicalOffer;
 
 fn current_rss_mib() -> f64 {
@@ -56,128 +60,6 @@ struct OnceProofSummary {
     book_totals: BTreeMap<String, crate::matrix::BucketCounts>,
     married_samples: Vec<crate::matrix::MarriedRow>,
     near_miss_samples: Vec<crate::matrix::NearMissSample>,
-}
-
-fn render_proof_html(summary: &OnceProofSummary, rec: &ReconcileReport) -> String {
-    let mut book_rows = String::new();
-    for t in &summary.telemetry {
-        let up_txt = t
-            .upstream_total_events
-            .map(|u| format!("{}/{} ({:.1}%)", t.captured_events, u, t.completeness_pct))
-            .unwrap_or_else(|| format!("{}", t.captured_events));
-        book_rows.push_str(&format!(
-            "<tr><td><b>{}</b></td><td>{}</td><td class='num ok'>{:.1} ms</td><td class='num'>{}</td><td class='num'>{:.1} KB</td><td class='num'>{}</td><td class='num'>{}</td><td class='num'>{}</td><td class='num ok'>{}</td><td class='num'>{}</td><td class='num'>{}</td></tr>",
-            t.book.to_uppercase(),
-            t.engine,
-            t.cycle_ms,
-            t.http_requests,
-            t.raw_kb,
-            t.sports_active,
-            t.leagues_count,
-            up_txt,
-            t.total_offers,
-            t.offers_with_limit_usd,
-            t.errors_count
-        ));
-    }
-
-    let top_fams: Vec<&String> = rec.market_families.iter().take(40).collect();
-    let fam_heads: String = top_fams.iter().map(|f| format!("<th>{f}</th>")).collect();
-    let mut mat_rows = String::new();
-    for b in &rec.books {
-        let bt = &rec.book_totals[b];
-        let cells: String = top_fams
-            .iter()
-            .map(|f| {
-                if let Some(c) = rec.matrix.get(b).and_then(|m| m.get(*f)) {
-                    if c.total > 0 {
-                        return format!("<td class='num'>{} ({}✓)</td>", c.total, c.married_exact + c.married_equiv);
-                    }
-                }
-                "<td class='num dim'>—</td>".to_string()
-            })
-            .collect();
-        mat_rows.push_str(&format!(
-            "<tr><td><b>{}</b></td><td class='num'><b>{}</b></td><td class='num ok'>{}</td><td class='num ok'>{}</td><td class='num warn'>{}</td><td class='num bad'>{}</td><td class='num'>{}</td>{}</tr>",
-            b.to_uppercase(),
-            bt.total,
-            bt.married_exact,
-            bt.married_equiv,
-            bt.rule_diff,
-            bt.near_miss,
-            bt.unique,
-            cells
-        ));
-    }
-
-    let mut mar_rows = String::new();
-    for m in rec.married_rows.iter().take(250) {
-        let quotes_str: String = m
-            .quotes
-            .iter()
-            .map(|(bk, q)| {
-                let lim = q.limit_usd.map(|l| format!(" ${l:.0}")).unwrap_or_default();
-                let am = q.american.map(|a| format!("{a:+}")).unwrap_or_else(|| "—".to_string());
-                format!("<span class='pill'><b>{bk}</b> {:.3} ({am}){lim}</span>", q.decimal)
-            })
-            .collect();
-        mar_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class='num ok'>{}</td><td>{}</td></tr>",
-            m.sport, m.league, m.event_name, m.market_family, m.subject, m.predicate, m.books_count, quotes_str
-        ));
-    }
-
-    format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>αβet Rust Cloud Scraper Fleet Proof</title>
-<style>
-body{{background:#070b14;color:#e2e8f0;font-family:ui-monospace,Consolas,monospace;margin:0;padding:18px;font-size:12px}}
-h1{{margin:0 0 4px;font-size:18px;color:#f8fafc}} .alpha{{color:#f5b942}} .sub{{color:#94a3b8;margin-bottom:14px}}
-.card{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;margin-bottom:14px}}
-.card h2{{margin:0 0 8px;font-size:13px;color:#f5b942;text-transform:uppercase}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}}
-.kbox{{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px}}
-.kbox .lbl{{font-size:10px;color:#94a3b8;text-transform:uppercase}} .kbox .val{{font-size:16px;font-weight:800;margin-top:3px}}
-.scroll{{max-height:420px;overflow:auto;border:1px solid #1e293b;border-radius:8px}}
-table{{width:100%;border-collapse:collapse;font-size:11px}}
-th,td{{padding:5px 7px;border-bottom:1px solid #1e293b;text-align:left;white-space:nowrap}}
-th{{background:#0b1120;color:#94a3b8;position:sticky;top:0}}
-.num{{text-align:right}} .ok{{color:#4ade80;font-weight:700}} .warn{{color:#f59e0b;font-weight:700}} .bad{{color:#f87171;font-weight:700}} .dim{{color:#475569}}
-.pill{{display:inline-block;padding:2px 6px;border-radius:999px;background:#1e293b;border:1px solid #334155;margin:1px 3px 1px 0;font-size:10px}}
-</style></head><body>
-<h1><span class="alpha">α</span>βet PURE RUST CLOUD SCRAPER FLEET — EXHAUSTIVE MULTI-BOOK PROOF</h1>
-<div class="sub">Generated UTC: {} · Runtime: {} · 100% Accounting Verified: <b class="ok">{}</b></div>
-<div class="kpis">
-  <div class="kbox"><div class="lbl">All {} Books Wall Time</div><div class="val ok">{:.1} ms</div></div>
-  <div class="kbox"><div class="lbl">Peak Process RSS</div><div class="val ok">{:.2} MiB</div></div>
-  <div class="kbox"><div class="lbl">Total Live Offers</div><div class="val ok">{}</div></div>
-  <div class="kbox"><div class="lbl">Shared Events (≥2 Books)</div><div class="val ok">{}</div></div>
-  <div class="kbox"><div class="lbl">Married Offers</div><div class="val ok">{}</div></div>
-  <div class="kbox"><div class="lbl">Canon Market Families</div><div class="val ok">{}</div></div>
-</div>
-<div class="card"><h2>1. Per-Book Concurrent Rust Engine Telemetry (11 Shared Engines → {} Live Books!)</h2>
-<div class="scroll"><table><thead><tr><th>Book</th><th>Shared Engine</th><th class="num">Cycle ms</th><th class="num">HTTP</th><th class="num">Raw KB</th><th class="num">Sports</th><th class="num">Leagues</th><th class="num">Events</th><th class="num">Offers</th><th class="num">$ Limits</th><th class="num">Err</th></tr></thead><tbody>{}</tbody></table></div></div>
-<div class="card"><h2>2. Growing 2D Matrix (Books Vertical × Canonical Market Families Horizontal)</h2>
-<div class="scroll"><table><thead><tr><th>Book</th><th class="num">Total</th><th class="num">Married</th><th class="num">Equiv</th><th class="num">RuleDiff</th><th class="num">NearMiss</th><th class="num">Unique</th>{}</tr></thead><tbody>{}</tbody></table></div></div>
-<div class="card"><h2>3. Live Married Offers Across All {} Books (Sorted by Book Depth)</h2>
-<div class="scroll"><table><thead><tr><th>Sport</th><th>League</th><th>Event</th><th>Market</th><th>Subject</th><th>Predicate</th><th class="num">Books</th><th>Quotes (+ $ Limits)</th></tr></thead><tbody>{}</tbody></table></div></div>
-</body></html>"#,
-        summary.generated_at,
-        summary.runtime,
-        summary.accounting_100pct_verified,
-        summary.books_count,
-        summary.total_wall_ms,
-        summary.peak_rss_mib,
-        summary.total_offers_all_books,
-        summary.shared_events_count,
-        summary.married_offers_count,
-        summary.market_families_discovered,
-        summary.books_count,
-        book_rows,
-        fam_heads,
-        mat_rows,
-        summary.books_count,
-        mar_rows
-    )
 }
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
@@ -272,8 +154,23 @@ async fn cmd_once(out_dir: PathBuf) {
         near_miss_samples: rec.near_miss_samples.iter().take(10).cloned().collect(),
     };
 
+    let explorer_snap = build_explorer_snapshot(
+        summary.generated_at.clone(),
+        summary.runtime.clone(),
+        "ONCE_PROOF_28_BOOKS".to_string(),
+        summary.peak_rss_mib,
+        summary.total_wall_ms,
+        summary.telemetry.clone(),
+        &rec,
+        &offers_by_book,
+        0,
+        0,
+        Vec::new(),
+        Vec::new(),
+    );
+
     let _ = std::fs::create_dir_all(&out_dir);
-    let html = render_proof_html(&summary, &rec);
+    let html = render_explorer_html(Some(&explorer_snap), false);
     let html_path = out_dir.join("RUST_FLEET_PROOF.html");
     let json_path = out_dir.join("rust_proof_summary.json");
     let _ = std::fs::write(&html_path, html);
@@ -544,8 +441,6 @@ async fn main() {
 /// Every book runs its OWN zero-sleep async loop and immediately pushes deltas over an `mpsc` channel
 /// so fast books (BetOnline 240ms, BetOpenly 300ms, Kalshi 500ms, FanDuel 800ms) NEVER wait on slower books!
 async fn run_cloud_actor_daemon() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
     let hub_url = std::env::var("HUB_PUSH_URL").ok().filter(|s| !s.trim().is_empty());
@@ -554,13 +449,13 @@ async fn run_cloud_actor_daemon() {
 
     let total_books = 10 + KAMBI_VERIFIED_SKINS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon ({total_books} books, 11 shared engines, port={port}, hub_push={})...",
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 11 shared engines, port={port}, hub_push={})...",
         hub_url.is_some()
     );
 
     let client = build_http2_client();
     let tracker = Arc::new(Mutex::new(DeltaTracker::default()));
-    let book_metrics: Arc<Mutex<BTreeMap<String, serde_json::Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let store = Arc::new(Mutex::new(LiveFleetStore::default()));
     let (tx, mut rx) = mpsc::channel::<Vec<crate::delta::PriceDelta>>(256);
     let started_at = Instant::now();
 
@@ -578,28 +473,24 @@ async fn run_cloud_actor_daemon() {
         });
     }
 
-    // Spawn 15 completely independent zero-sleep book actors (ZERO barrier sync!)
+    // Spawn 28 completely independent zero-sleep book actors (ZERO barrier sync!)
     macro_rules! spawn_actor {
         ($c_ident:ident, $call:expr) => {{
             let $c_ident = client.clone();
             let tr = tracker.clone();
-            let bm = book_metrics.clone();
+            let st = store.clone();
             let tx_c = tx.clone();
             tokio::spawn(async move {
-                let mut cycles = 0u64;
                 loop {
                     let res = $call.await;
-                    cycles += 1;
                     let deltas = tr.lock().unwrap().ingest(&res.offers);
-                    bm.lock().unwrap().insert(
-                        res.telemetry.book.clone(),
-                        serde_json::json!({
-                            "cycles": cycles,
-                            "last_ms": res.telemetry.cycle_ms,
-                            "offers": res.telemetry.total_offers,
-                            "errors": res.telemetry.errors_count,
-                        }),
-                    );
+                    {
+                        let mut s = st.lock().unwrap();
+                        let bk = res.telemetry.book.clone();
+                        *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                        s.telemetry_by_book.insert(bk.clone(), res.telemetry);
+                        s.offers_by_book.insert(bk, res.offers);
+                    }
                     if !deltas.is_empty() {
                         let _ = tx_c.try_send(deltas);
                     }
@@ -622,23 +513,19 @@ async fn run_cloud_actor_daemon() {
         let sk = skin.clone();
         let c = client.clone();
         let tr = tracker.clone();
-        let bm = book_metrics.clone();
+        let st = store.clone();
         let tx_c = tx.clone();
         tokio::spawn(async move {
-            let mut cycles = 0u64;
             loop {
                 let res = scrape_kambi_skin(&c, &sk).await;
-                cycles += 1;
                 let deltas = tr.lock().unwrap().ingest(&res.offers);
-                bm.lock().unwrap().insert(
-                    res.telemetry.book.clone(),
-                    serde_json::json!({
-                        "cycles": cycles,
-                        "last_ms": res.telemetry.cycle_ms,
-                        "offers": res.telemetry.total_offers,
-                        "errors": res.telemetry.errors_count,
-                    }),
-                );
+                {
+                    let mut s = st.lock().unwrap();
+                    let bk = res.telemetry.book.clone();
+                    *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                    s.telemetry_by_book.insert(bk.clone(), res.telemetry);
+                    s.offers_by_book.insert(bk, res.offers);
+                }
                 if !deltas.is_empty() {
                     let _ = tx_c.try_send(deltas);
                 }
@@ -646,39 +533,5 @@ async fn run_cloud_actor_daemon() {
         });
     }
 
-    // Built-in minimal HTTP `/health` & `/metrics` server for HuggingFace Space #2 health checks
-    if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)).await {
-        loop {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let tr = tracker.clone();
-                let bm = book_metrics.clone();
-                let up_s = started_at.elapsed().as_secs();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 512];
-                    let _ = sock.read(&mut buf).await;
-                    let body = {
-                        let t = tr.lock().unwrap();
-                        let m = bm.lock().unwrap();
-                        serde_json::json!({
-                            "status": "ok",
-                            "service": "abet-scraper-fleet",
-                            "uptime_sec": up_s,
-                            "rss_mib": current_rss_mib(),
-                            "books_active": m.len(),
-                            "total_deltas_emitted": t.total_deltas_emitted,
-                            "limit_raise_steam_signals": t.total_limit_raise_steam_signals,
-                            "books": *m,
-                        })
-                        .to_string()
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        }
-    }
+    serve_explorer_http(port, started_at, current_rss_mib, tracker, store).await;
 }
