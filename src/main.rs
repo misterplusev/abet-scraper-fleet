@@ -121,7 +121,7 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
     }
     {
         let c = client.clone();
-        handles.push(tokio::spawn(async move { scrape_novig(&c).await }));
+        handles.push(tokio::spawn(async move { scrape_novig(&c, 12).await }));
     }
     {
         let c = client.clone();
@@ -134,7 +134,10 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
         let sk = skin.clone();
-        handles.push(tokio::spawn(async move { scrape_kambi_skin(&c, &sk).await }));
+        // Pull deep player props, team props, alt lines & futures on flagship US Kambi skins (`ballybet`, `betrivers_pa`)
+        // in --once proof (and across all skins in --daemon mode!) without flooding Kambi CDN burst limits.
+        let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa") { 8 } else { 0 };
+        handles.push(tokio::spawn(async move { scrape_kambi_skin(&c, &sk, deep_n).await }));
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
         let c = client.clone();
@@ -403,7 +406,7 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         let sk = skin.clone();
         handles.push(tokio::spawn(async move {
             while Instant::now() < deadline {
-                let res = scrape_kambi_skin(&c, &sk).await;
+                let res = scrape_kambi_skin(&c, &sk, 0).await;
                 tr.lock().unwrap().ingest(&res.offers);
                 st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
             }
@@ -455,14 +458,14 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         }));
     }
 
-    // Zero-sleep back-to-back Novig REST CLOB loop
+    // Zero-sleep back-to-back Novig v3 Catalog CLOB loop
     {
         let c = client.clone();
         let tr = tracker.clone();
         let st = stats.clone();
         handles.push(tokio::spawn(async move {
             while Instant::now() < deadline {
-                let res = scrape_novig(&c).await;
+                let res = scrape_novig(&c, 6).await;
                 tr.lock().unwrap().ingest(&res.offers);
                 st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
             }
@@ -640,7 +643,7 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_bovada(&c));
     spawn_actor!(c, scrape_smarkets(&c));
     spawn_actor!(c, scrape_underdog(&c));
-    spawn_actor!(c, scrape_novig(&c));
+    spawn_actor!(c, scrape_novig(&c, 25));
     spawn_actor!(c, scrape_fliff(&c));
     spawn_actor!(c, scrape_betr_au(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
@@ -665,7 +668,8 @@ async fn run_cloud_actor_daemon() {
     }
     for skin in KAMBI_VERIFIED_SKINS {
         let sk = skin.clone();
-        spawn_actor!(c, scrape_kambi_skin(&c, &sk));
+        let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
+        spawn_actor!(c, scrape_kambi_skin(&c, &sk, deep_n));
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
         let b = brand.clone();
