@@ -1,0 +1,19 @@
+name: Rust Fleet Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        run: cargo test --verbose
+      - name: Build Linux release binary
+        run: cargo build --release
+      - name: Verify binary size
+        run: ls -lh target/release/abet-scraper-fleet

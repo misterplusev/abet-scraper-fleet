@@ -1,0 +1,397 @@
+//! Book #1 Modular Async HTTP/2 Rust Engine: FanDuel (ALL 14 Sports + Dynamic ALL-TAB Deep Crawl).
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use chrono::Utc;
+use futures::stream::{self, StreamExt};
+use reqwest::Client;
+use serde_json::Value;
+
+use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::rosetta::{
+    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
+    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+};
+
+const FD_BASE: &str = "https://sbapi.nj.sportsbook.fanduel.com/api";
+const FD_AK: &str = "FhMFpcPWXMeyZxOx";
+
+const FD_SPORTS: &[(&str, &str)] = &[
+    ("6423", "football"),
+    ("7522", "basketball"),
+    ("7524", "hockey"),
+    ("7511", "baseball"),
+    ("1", "soccer"),
+    ("2", "tennis"),
+    ("3", "golf"),
+    ("26420387", "mma"),
+    ("6", "boxing"),
+    ("4", "cricket"),
+    ("5", "rugby"),
+    ("3503", "darts"),
+    ("6422", "snooker"),
+    ("2593174", "table_tennis"),
+];
+
+fn tab_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
+    let events = att.get("events").and_then(|v| v.as_object());
+    let comps = att.get("competitions").and_then(|v| v.as_object());
+    let Some(markets) = att.get("markets").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut offers = Vec::with_capacity(markets.len() * 2);
+
+    for (mid, m) in markets {
+        let status = m.get("marketStatus").and_then(|v| v.as_str()).unwrap_or("OPEN");
+        if !status.eq_ignore_ascii_case("OPEN") && !status.eq_ignore_ascii_case("ACTIVE") {
+            continue;
+        }
+
+        let ev_id = m
+            .get("eventId")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+
+        let ev = events.and_then(|e| e.get(&ev_id));
+        let comp_id = ev
+            .and_then(|e| e.get("competitionId"))
+            .or_else(|| m.get("competitionId"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+
+        let league = comps
+            .and_then(|c| c.get(&comp_id))
+            .and_then(|c| c.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_sport)
+            .to_string();
+
+        let ev_name = ev
+            .and_then(|e| e.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| m.get("eventName").and_then(|v| v.as_str()))
+            .unwrap_or("unknown")
+            .to_string();
+
+        let (away, home) = split_matchup(&ev_name);
+        let start_iso = ev
+            .and_then(|e| e.get("openDate"))
+            .and_then(|v| v.as_str())
+            .or_else(|| m.get("marketTime").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let is_live = m.get("inPlay").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ev.and_then(|e| e.get("inPlay")).and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let raw_mtype = m.get("marketType").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let raw_mname = m.get("marketName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (fam, period) = classify_market_family(&raw_mtype, &raw_mname);
+        let stat_name = fam.strip_prefix("prop_").unwrap_or(&fam);
+        let ev_key = canonical_event_key(default_sport, &away, &home, &start_iso);
+
+        let rule = if fam == "moneyline_3way" {
+            "3way_reg"
+        } else if default_sport == "soccer" && matches!(fam.as_str(), "moneyline" | "spread" | "total") {
+            "reg_90m"
+        } else {
+            "incl_ot"
+        }
+        .to_string();
+
+        let Some(runners) = m.get("runners").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for r in runners {
+            let r_status = r.get("runnerStatus").and_then(|v| v.as_str()).unwrap_or("ACTIVE");
+            if !r_status.eq_ignore_ascii_case("ACTIVE") {
+                continue;
+            }
+            let dec = r
+                .pointer("/winRunnerOdds/trueOdds/decimalOdds/decimalOdds")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if dec <= 1.0001 {
+                continue;
+            }
+            let amer = r
+                .pointer("/winRunnerOdds/americanDisplayOdds/americanOdds")
+                .and_then(|v| v.as_i64())
+                .map(|x| x as i32)
+                .or_else(|| decimal_to_american(dec));
+
+            let sel_raw = r.get("runnerName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let mut hcp = r.get("handicap").and_then(|v| v.as_f64());
+            if hcp == Some(0.0) && matches!(fam.as_str(), "moneyline" | "moneyline_3way" | "btts" | "outright_future") {
+                hcp = None;
+            }
+
+            let subject = if fam.starts_with("prop_") {
+                let s_clean = sel_raw
+                    .split(" - ")
+                    .next()
+                    .unwrap_or(&sel_raw)
+                    .split(" Over ")
+                    .next()
+                    .unwrap_or(&sel_raw)
+                    .split(" Under ")
+                    .next()
+                    .unwrap_or(&sel_raw);
+                let n = norm_text(s_clean);
+                if n.is_empty() { norm_text(&raw_mname) } else { n }
+            } else if matches!(fam.as_str(), "total" | "alt_total") {
+                "game".to_string()
+            } else if matches!(fam.as_str(), "moneyline" | "moneyline_3way" | "spread" | "alt_spread") {
+                norm_team(&sel_raw)
+            } else {
+                let n = norm_text(&sel_raw);
+                if n.is_empty() { "game".to_string() } else { n }
+            };
+
+            let has_digit = sel_raw.chars().any(|c| c.is_ascii_digit());
+            let pred_in = if fam.starts_with("prop_") && !has_digit {
+                format!("{sel_raw} {raw_mname}")
+            } else {
+                sel_raw.clone()
+            };
+            let (pred, eq_mode) = parse_discrete_predicate(stat_name, &pred_in, hcp);
+
+            offers.push(CanonicalOffer {
+                book: "fanduel".to_string(),
+                sport: norm_sport(default_sport),
+                league: league.clone(),
+                event_id_raw: ev_id.clone(),
+                event_name: ev_name.clone(),
+                away_team: away.clone(),
+                home_team: home.clone(),
+                start_time_utc: start_iso.clone(),
+                is_live,
+                market_id_raw: mid.clone(),
+                raw_market_type: raw_mtype.clone(),
+                raw_market_name: raw_mname.clone(),
+                canonical_event_key: ev_key.clone(),
+                canonical_market_family: fam.clone(),
+                period: period.clone(),
+                subject,
+                canonical_predicate: pred,
+                equiv_mode: eq_mode,
+                settlement_rule: rule.clone(),
+                selection_raw: sel_raw,
+                handicap: hcp,
+                price_decimal: (dec * 10000.0).round() / 10000.0,
+                price_american: amer,
+                limit_usd: None,
+                observed_at_ms: observed_ms,
+            });
+        }
+    }
+    offers
+}
+
+pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycleResult {
+    let t0 = Instant::now();
+    let observed_ms = Utc::now().timestamp_millis();
+
+    let fd_sports: Vec<(String, String)> = FD_SPORTS
+        .iter()
+        .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+        .collect();
+    let sport_results: Vec<_> = stream::iter(fd_sports)
+        .map(|(et_id, sp)| {
+            let client = client.clone();
+            async move {
+                let url = format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={FD_AK}");
+                let resp = client.get(&url).send().await?;
+                let bytes = resp.bytes().await?;
+                let raw_len = bytes.len();
+                let val: Value = serde_json::from_slice(&bytes)?;
+                let att = val.get("attachments").cloned().unwrap_or(Value::Null);
+                let offs = parse_attachments(&att, &sp, observed_ms);
+                let mut matchups: Vec<(u8, String, String)> = Vec::new();
+                if let Some(evs) = att.get("events").and_then(|v| v.as_object()) {
+                    let comps = att.get("competitions").and_then(|v| v.as_object());
+                    for (eid, ev) in evs {
+                        let nm = ev.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if nm.contains(" @ ") || nm.contains(" v ") || nm.contains(" vs ") {
+                            let cid = ev
+                                .get("competitionId")
+                                .map(|v| match v {
+                                    Value::String(s) => s.clone(),
+                                    Value::Number(n) => n.to_string(),
+                                    _ => String::new(),
+                                })
+                                .unwrap_or_default();
+                            let cname = comps
+                                .and_then(|c| c.get(&cid))
+                                .and_then(|c| c.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let prio = if cname.contains("nfl") || cname.contains("nba") || cname.contains("nhl") { 0 } else { 1 };
+                            matchups.push((prio, sp.clone(), eid.clone()));
+                        }
+                    }
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sp, offs, matchups, raw_len))
+            }
+        })
+        .buffer_unordered(14)
+        .collect()
+        .await;
+
+    let tier0_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut all_offers: HashMap<String, CanonicalOffer> = HashMap::new();
+    let mut matchups: Vec<(u8, String, String)> = Vec::new();
+    let mut raw_bytes: usize = 0;
+    let mut http_reqs: usize = 0;
+    let mut errors: usize = 0;
+    let mut active_sports: HashSet<String> = HashSet::new();
+
+    for res in sport_results {
+        match res {
+            Ok((sp, offs, mlist, rb)) => {
+                http_reqs += 1;
+                raw_bytes += rb;
+                if !offs.is_empty() {
+                    active_sports.insert(sp);
+                }
+                for o in offs {
+                    all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
+                }
+                matchups.extend(mlist);
+            }
+            Err(_) => errors += 1,
+        }
+    }
+
+    matchups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let deep_targets: Vec<(String, String)> = matchups.into_iter().take(max_deep_events).map(|(_, sp, eid)| (sp, eid)).collect();
+
+    if !deep_targets.is_empty() {
+        let deep_results: Vec<_> = stream::iter(deep_targets)
+            .map(|(sp, eid)| {
+                let client = client.clone();
+                async move {
+                    let base_url = format!("{FD_BASE}/event-page?eventId={eid}&_ak={FD_AK}");
+                    let resp = client.get(&base_url).send().await?;
+                    let b0 = resp.bytes().await?;
+                    let mut rb = b0.len();
+                    let mut reqs = 1usize;
+                    let v0: Value = serde_json::from_slice(&b0)?;
+                    let mut offs = parse_attachments(v0.get("attachments").unwrap_or(&Value::Null), &sp, observed_ms);
+
+                    let mut slugs: Vec<String> = Vec::new();
+                    let mut seen: HashSet<String> = HashSet::from(["popular".to_string()]);
+                    if let Some(tabs) = v0.pointer("/layout/tabs").and_then(|v| v.as_object()) {
+                        for tobj in tabs.values() {
+                            if let Some(title) = tobj.get("title").and_then(|v| v.as_str()) {
+                                let sl = tab_slug(title);
+                                if !sl.is_empty() && seen.insert(sl.clone()) {
+                                    slugs.push(sl);
+                                }
+                            }
+                        }
+                    }
+
+                    let tab_futs: Vec<_> = stream::iter(slugs)
+                        .map(|sl| {
+                            let client = client.clone();
+                            let eid = eid.clone();
+                            let sp = sp.clone();
+                            async move {
+                                let u = format!("{FD_BASE}/event-page?eventId={eid}&tab={sl}&_ak={FD_AK}");
+                                let r = client.get(&u).send().await.ok()?;
+                                let bs = r.bytes().await.ok()?;
+                                let len = bs.len();
+                                let val: Value = serde_json::from_slice(&bs).ok()?;
+                                let tab_offs = parse_attachments(val.get("attachments").unwrap_or(&Value::Null), &sp, observed_ms);
+                                Some((len, tab_offs))
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect()
+                        .await;
+
+                    for item in tab_futs.into_iter().flatten() {
+                        reqs += 1;
+                        rb += item.0;
+                        offs.extend(item.1);
+                    }
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((offs, rb, reqs))
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        for r in deep_results {
+            match r {
+                Ok((offs, rb, reqs)) => {
+                    http_reqs += reqs;
+                    raw_bytes += rb;
+                    for o in offs {
+                        all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
+                    }
+                }
+                Err(_) => errors += 1,
+            }
+        }
+    }
+
+    let offers: Vec<CanonicalOffer> = all_offers.into_values().collect();
+    let leagues: HashSet<&str> = offers.iter().map(|o| o.league.as_str()).collect();
+    let events: HashSet<&str> = offers.iter().map(|o| o.event_id_raw.as_str()).collect();
+    let fams: HashSet<&str> = offers.iter().map(|o| o.canonical_market_family.as_str()).collect();
+    let prop_offers = offers.iter().filter(|o| o.canonical_market_family.starts_with("prop_")).count();
+    let discrete_equiv_offers = offers.iter().filter(|o| o.equiv_mode == "discrete_equiv").count();
+
+    BookCycleResult {
+        telemetry: BookTelemetry {
+            book: "fanduel".to_string(),
+            engine: "flutter_fanduel".to_string(),
+            cycle_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+            tier0_ms: (tier0_ms * 10.0).round() / 10.0,
+            http_requests: http_reqs,
+            raw_kb: ((raw_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            sports_active: active_sports.len(),
+            leagues_count: leagues.len(),
+            upstream_total_events: None,
+            captured_events: events.len(),
+            completeness_pct: 100.0,
+            total_offers: offers.len(),
+            prop_offers,
+            discrete_equiv_offers,
+            offers_with_limit_usd: 0,
+            market_families_count: fams.len(),
+            errors_count: errors,
+            masked_geo_blocked: false,
+        },
+        offers,
+    }
+}

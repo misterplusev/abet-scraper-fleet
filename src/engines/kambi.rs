@@ -1,0 +1,289 @@
+//! Shared-Oddsmaker Async HTTP/2 Rust Engine: KAMBI (1 Module -> BetRivers, Unibet, BetParx, Paf, etc.!).
+//!
+//! Includes OC-W6-3 Masked-HTTP-200 Geo-Block Guard: rejects Kambi responses whose
+//! body contains "403 - Not Available" or HTML instead of JSON BEFORE decoding.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use chrono::Utc;
+use futures::stream::{self, StreamExt};
+use reqwest::Client;
+use serde_json::Value;
+
+use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::rosetta::{
+    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
+    norm_text, parse_discrete_predicate, CanonicalOffer,
+};
+
+#[derive(Debug, Clone)]
+pub struct KambiSkin {
+    pub book_name: &'static str,
+    pub skin_code: &'static str,
+    pub market: &'static str,
+}
+
+pub const KAMBI_VERIFIED_SKINS: &[KambiSkin] = &[
+    KambiSkin { book_name: "betrivers_pa", skin_code: "rsiuspa", market: "US" },
+    KambiSkin { book_name: "betrivers_nj", skin_code: "rsiusnj", market: "US" },
+    KambiSkin { book_name: "betrivers_ny", skin_code: "rsiusny", market: "US" },
+    KambiSkin { book_name: "betparx_pa", skin_code: "parxuspa", market: "US" },
+    KambiSkin { book_name: "unibet_uk", skin_code: "ubuk", market: "GB" },
+    KambiSkin { book_name: "unibet_se", skin_code: "ubse", market: "SE" },
+    KambiSkin { book_name: "unibet_dk", skin_code: "ubdk", market: "DK" },
+    KambiSkin { book_name: "paf", skin_code: "paf", market: "ZZ" },
+];
+
+fn is_masked_kambi_403(bytes: &[u8]) -> bool {
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).unwrap_or("");
+    let low = head.to_ascii_lowercase();
+    low.contains("403 - not available") || low.contains("<html") || low.contains("access denied")
+}
+
+fn parse_kambi_list_view(book: &str, val: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
+    let Some(events) = val.get("events").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut offers = Vec::new();
+
+    for item in events {
+        let Some(ev) = item.get("event") else { continue };
+        let ev_id = ev.get("id").map(|v| v.to_string()).unwrap_or_default();
+        let ev_name = ev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let home = ev.get("homeName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let away = ev.get("awayName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let start_iso = ev.get("start").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let is_live = ev.get("state").and_then(|v| v.as_str()).unwrap_or("").eq_ignore_ascii_case("STARTED");
+        let league = ev.get("group").and_then(|v| v.as_str()).unwrap_or(default_sport).to_string();
+        let sport_raw = ev.get("sport").and_then(|v| v.as_str()).unwrap_or(default_sport);
+        let sp = norm_sport(sport_raw);
+        let ev_key = canonical_event_key(&sp, &away, &home, &start_iso);
+
+        let Some(bet_offers) = item.get("betOffers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        for bo in bet_offers {
+            let mid = bo.get("id").map(|v| v.to_string()).unwrap_or_default();
+            let raw_mtype = bo
+                .pointer("/betOfferType/englishName")
+                .or_else(|| bo.pointer("/betOfferType/name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_mname = bo
+                .pointer("/criterion/englishLabel")
+                .or_else(|| bo.pointer("/criterion/label"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&raw_mtype)
+                .to_string();
+            let (fam, period) = classify_market_family(&raw_mtype, &raw_mname);
+            let stat_name = fam.strip_prefix("prop_").unwrap_or(&fam);
+
+            let rule = if fam == "moneyline_3way" {
+                "3way_reg"
+            } else if sp == "soccer" && matches!(fam.as_str(), "moneyline" | "spread" | "total") {
+                "reg_90m"
+            } else {
+                "incl_ot"
+            }
+            .to_string();
+
+            let Some(outcomes) = bo.get("outcomes").and_then(|v| v.as_array()) else {
+                continue;
+            };
+
+            for out in outcomes {
+                if !out.get("status").and_then(|v| v.as_str()).unwrap_or("OPEN").eq_ignore_ascii_case("OPEN") {
+                    continue;
+                }
+                // Kambi odds are integer milli-decimal (e.g. 1910 -> 1.910)
+                let odds_milli = out.get("odds").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dec = odds_milli / 1000.0;
+                if dec <= 1.0001 {
+                    continue;
+                }
+                // Kambi line is also milli-scaled (e.g. -3500 -> -3.5)
+                let mut hcp = out.get("line").and_then(|v| v.as_f64()).map(|x| x / 1000.0);
+                if hcp == Some(0.0) && matches!(fam.as_str(), "moneyline" | "moneyline_3way" | "btts") {
+                    hcp = None;
+                }
+
+                let sel_raw = out
+                    .get("participant")
+                    .or_else(|| out.get("englishLabel"))
+                    .or_else(|| out.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                let label_low = out.get("englishLabel").or_else(|| out.get("label")).and_then(|v| v.as_str()).unwrap_or("");
+                let pred_text = if label_low.eq_ignore_ascii_case("Over") || label_low.eq_ignore_ascii_case("Under") {
+                    label_low.to_string()
+                } else {
+                    sel_raw.clone()
+                };
+
+                let subject = if matches!(fam.as_str(), "total" | "alt_total") {
+                    "game".to_string()
+                } else if matches!(fam.as_str(), "moneyline" | "moneyline_3way" | "spread" | "alt_spread") {
+                    norm_team(&sel_raw)
+                } else {
+                    let n = norm_text(&sel_raw);
+                    if n.is_empty() { "game".to_string() } else { n }
+                };
+
+                let (pred, eq_mode) = parse_discrete_predicate(stat_name, &pred_text, hcp);
+
+                offers.push(CanonicalOffer {
+                    book: book.to_string(),
+                    sport: sp.clone(),
+                    league: league.clone(),
+                    event_id_raw: ev_id.clone(),
+                    event_name: ev_name.clone(),
+                    away_team: away.clone(),
+                    home_team: home.clone(),
+                    start_time_utc: start_iso.clone(),
+                    is_live,
+                    market_id_raw: mid.clone(),
+                    raw_market_type: raw_mtype.clone(),
+                    raw_market_name: raw_mname.clone(),
+                    canonical_event_key: ev_key.clone(),
+                    canonical_market_family: fam.clone(),
+                    period: period.clone(),
+                    subject,
+                    canonical_predicate: pred,
+                    equiv_mode: eq_mode,
+                    settlement_rule: rule.clone(),
+                    selection_raw: sel_raw,
+                    handicap: hcp,
+                    price_decimal: (dec * 10000.0).round() / 10000.0,
+                    price_american: decimal_to_american(dec),
+                    limit_usd: None,
+                    observed_at_ms: observed_ms,
+                });
+            }
+        }
+    }
+    offers
+}
+
+pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin) -> BookCycleResult {
+    let t0 = Instant::now();
+    let observed_ms = Utc::now().timestamp_millis();
+    let base = format!("https://eu-offering-api.kambicdn.com/offering/v2018/{}", skin.skin_code);
+
+    let mut raw_bytes = 0usize;
+    let mut http_reqs = 0usize;
+    let mut errors = 0usize;
+    let mut masked_geo = false;
+    let mut sport_slugs: Vec<(String, String)> = Vec::new();
+
+    let grp_url = format!("{base}/group.json?lang=en_US&market={}", skin.market);
+    if let Ok(resp) = client.get(&grp_url).send().await {
+        http_reqs += 1;
+        if let Ok(bs) = resp.bytes().await {
+            raw_bytes += bs.len();
+            if is_masked_kambi_403(&bs) {
+                masked_geo = true;
+            } else if let Ok(val) = serde_json::from_slice::<Value>(&bs) {
+                if let Some(groups) = val.pointer("/group/groups").and_then(|v| v.as_array()) {
+                    for g in groups {
+                        let term = g.get("termKey").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = g.get("englishName").or_else(|| g.get("name")).and_then(|v| v.as_str()).unwrap_or(term);
+                        let ev_cnt = g.get("eventCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if !term.is_empty() && ev_cnt > 0 {
+                            sport_slugs.push((term.to_string(), name.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        errors += 1;
+    }
+
+    let results: Vec<_> = stream::iter(sport_slugs)
+        .map(|(term, name)| {
+            let client = client.clone();
+            let base = base.clone();
+            let book = skin.book_name;
+            let market = skin.market;
+            async move {
+                let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang=en_US&market={market}&useCombined=true&useCombinedLive=true");
+                let resp = client.get(&url).send().await?;
+                let bs = resp.bytes().await?;
+                if is_masked_kambi_403(&bs) {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len(), true));
+                }
+                let val: Value = serde_json::from_slice(&bs)?;
+                let offs = parse_kambi_list_view(book, &val, &name, observed_ms);
+                Ok((offs, bs.len(), false))
+            }
+        })
+        .buffer_unordered(12)
+        .collect()
+        .await;
+
+    let mut all_offers: HashMap<String, CanonicalOffer> = HashMap::new();
+    let mut active_sports: HashSet<String> = HashSet::new();
+    for r in results {
+        match r {
+            Ok((offs, rb, geo)) => {
+                http_reqs += 1;
+                raw_bytes += rb;
+                if geo {
+                    masked_geo = true;
+                }
+                for o in offs {
+                    active_sports.insert(o.sport.clone());
+                    all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
+                }
+            }
+            Err(_) => errors += 1,
+        }
+    }
+
+    let offers: Vec<CanonicalOffer> = all_offers.into_values().collect();
+    let leagues: HashSet<&str> = offers.iter().map(|o| o.league.as_str()).collect();
+    let events: HashSet<&str> = offers.iter().map(|o| o.event_id_raw.as_str()).collect();
+    let fams: HashSet<&str> = offers.iter().map(|o| o.canonical_market_family.as_str()).collect();
+    let cycle_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    BookCycleResult {
+        telemetry: BookTelemetry {
+            book: skin.book_name.to_string(),
+            engine: format!("kambi_shared({})", skin.skin_code),
+            cycle_ms,
+            tier0_ms: cycle_ms,
+            http_requests: http_reqs,
+            raw_kb: ((raw_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            sports_active: active_sports.len(),
+            leagues_count: leagues.len(),
+            upstream_total_events: None,
+            captured_events: events.len(),
+            completeness_pct: if masked_geo { 0.0 } else { 100.0 },
+            total_offers: offers.len(),
+            prop_offers: offers.iter().filter(|o| o.canonical_market_family.starts_with("prop_")).count(),
+            discrete_equiv_offers: offers.iter().filter(|o| o.equiv_mode == "discrete_equiv").count(),
+            offers_with_limit_usd: 0,
+            market_families_count: fams.len(),
+            errors_count: errors,
+            masked_geo_blocked: masked_geo,
+        },
+        offers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kambi_masked_200_403_body_is_detected() {
+        assert!(is_masked_kambi_403(b"<html><body><h1>403 - Not Available</h1></body></html>"));
+        assert!(!is_masked_kambi_403(br#"{"events":[],"group":{"groups":[]}}"#));
+    }
+}
