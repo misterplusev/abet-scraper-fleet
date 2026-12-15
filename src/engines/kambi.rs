@@ -25,10 +25,22 @@ pub struct KambiSkin {
 }
 
 pub const KAMBI_VERIFIED_SKINS: &[KambiSkin] = &[
+    // US Regulated Kambi Skins (7)
     KambiSkin { book_name: "betrivers_pa", skin_code: "rsiuspa", market: "US" },
     KambiSkin { book_name: "betrivers_nj", skin_code: "rsiusnj", market: "US" },
     KambiSkin { book_name: "betrivers_ny", skin_code: "rsiusny", market: "US" },
+    KambiSkin { book_name: "betrivers_il", skin_code: "rsiusil", market: "US" },
+    KambiSkin { book_name: "betrivers_mi", skin_code: "rsiusmi", market: "US" },
     KambiSkin { book_name: "betparx_pa", skin_code: "parxuspa", market: "US" },
+    KambiSkin { book_name: "betparx_md", skin_code: "parxusmd", market: "US" },
+    KambiSkin { book_name: "ballybet", skin_code: "bcsusaz", market: "US" },
+    // Canada & EU/UK/Nordic Kambi Skins (10)
+    KambiSkin { book_name: "betrivers_on", skin_code: "rsicaon", market: "CA" },
+    KambiSkin { book_name: "betuk", skin_code: "betuk", market: "GB" },
+    KambiSkin { book_name: "grosvenor", skin_code: "gruk", market: "GB" },
+    KambiSkin { book_name: "atg", skin_code: "atg", market: "SE" },
+    KambiSkin { book_name: "svenskaspel", skin_code: "svenskaspel", market: "SE" },
+    KambiSkin { book_name: "pmu", skin_code: "pmusportsfr", market: "FR" },
     KambiSkin { book_name: "unibet_uk", skin_code: "ubuk", market: "GB" },
     KambiSkin { book_name: "unibet_se", skin_code: "ubse", market: "SE" },
     KambiSkin { book_name: "unibet_dk", skin_code: "ubdk", market: "DK" },
@@ -214,6 +226,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin) -> BookCycleRe
             async move {
                 let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang=en_US&market={market}&useCombined=true&useCombinedLive=true");
                 let resp = client.get(&url).send().await?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status().as_u16()).into());
+                }
                 let bs = resp.bytes().await?;
                 if is_masked_kambi_403(&bs) {
                     return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len(), true));
@@ -223,7 +238,7 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin) -> BookCycleRe
                 Ok((offs, bs.len(), false))
             }
         })
-        .buffer_unordered(12)
+        .buffer_unordered(4)
         .collect()
         .await;
 

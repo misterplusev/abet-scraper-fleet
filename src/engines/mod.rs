@@ -1,11 +1,14 @@
 pub mod betonline;
 pub mod betopenly;
+pub mod bovada;
 pub mod fanduel;
 pub mod kalshi;
 pub mod kambi;
 pub mod matchbook;
 pub mod polymarket;
 pub mod prophetx;
+pub mod smarkets;
+pub mod underdog;
 
 use std::time::Duration;
 

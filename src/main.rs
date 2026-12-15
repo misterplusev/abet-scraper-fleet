@@ -16,6 +16,7 @@ use crate::delta::{push_deltas_to_hub, DeltaTracker};
 use crate::engines::{
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
+    bovada::scrape_bovada,
     build_http2_client,
     fanduel::scrape_fanduel,
     kalshi::scrape_kalshi,
@@ -23,6 +24,8 @@ use crate::engines::{
     matchbook::scrape_matchbook,
     polymarket::scrape_polymarket,
     prophetx::scrape_prophetx,
+    smarkets::scrape_smarkets,
+    underdog::scrape_underdog,
     BookCycleResult, BookTelemetry,
 };
 use crate::matrix::{reconcile_books, ReconcileReport};
@@ -144,38 +147,41 @@ th{{background:#0b1120;color:#94a3b8;position:sticky;top:0}}
 <h1><span class="alpha">α</span>βet PURE RUST CLOUD SCRAPER FLEET — EXHAUSTIVE MULTI-BOOK PROOF</h1>
 <div class="sub">Generated UTC: {} · Runtime: {} · 100% Accounting Verified: <b class="ok">{}</b></div>
 <div class="kpis">
-  <div class="kbox"><div class="lbl">All 6 Books Wall Time</div><div class="val ok">{:.1} ms</div></div>
+  <div class="kbox"><div class="lbl">All {} Books Wall Time</div><div class="val ok">{:.1} ms</div></div>
   <div class="kbox"><div class="lbl">Peak Process RSS</div><div class="val ok">{:.2} MiB</div></div>
   <div class="kbox"><div class="lbl">Total Live Offers</div><div class="val ok">{}</div></div>
   <div class="kbox"><div class="lbl">Shared Events (≥2 Books)</div><div class="val ok">{}</div></div>
   <div class="kbox"><div class="lbl">Married Offers</div><div class="val ok">{}</div></div>
   <div class="kbox"><div class="lbl">Canon Market Families</div><div class="val ok">{}</div></div>
 </div>
-<div class="card"><h2>1. Per-Book Concurrent Rust Engine Telemetry (3 Engines → 6 Live Books!)</h2>
+<div class="card"><h2>1. Per-Book Concurrent Rust Engine Telemetry (11 Shared Engines → {} Live Books!)</h2>
 <div class="scroll"><table><thead><tr><th>Book</th><th>Shared Engine</th><th class="num">Cycle ms</th><th class="num">HTTP</th><th class="num">Raw KB</th><th class="num">Sports</th><th class="num">Leagues</th><th class="num">Events</th><th class="num">Offers</th><th class="num">$ Limits</th><th class="num">Err</th></tr></thead><tbody>{}</tbody></table></div></div>
 <div class="card"><h2>2. Growing 2D Matrix (Books Vertical × Canonical Market Families Horizontal)</h2>
 <div class="scroll"><table><thead><tr><th>Book</th><th class="num">Total</th><th class="num">Married</th><th class="num">Equiv</th><th class="num">RuleDiff</th><th class="num">NearMiss</th><th class="num">Unique</th>{}</tr></thead><tbody>{}</tbody></table></div></div>
-<div class="card"><h2>3. Live Married Offers Across All 6 Books (Sorted by Book Depth)</h2>
+<div class="card"><h2>3. Live Married Offers Across All {} Books (Sorted by Book Depth)</h2>
 <div class="scroll"><table><thead><tr><th>Sport</th><th>League</th><th>Event</th><th>Market</th><th>Subject</th><th>Predicate</th><th class="num">Books</th><th>Quotes (+ $ Limits)</th></tr></thead><tbody>{}</tbody></table></div></div>
 </body></html>"#,
         summary.generated_at,
         summary.runtime,
         summary.accounting_100pct_verified,
+        summary.books_count,
         summary.total_wall_ms,
         summary.peak_rss_mib,
         summary.total_offers_all_books,
         summary.shared_events_count,
         summary.married_offers_count,
         summary.market_families_discovered,
+        summary.books_count,
         book_rows,
         fam_heads,
         mat_rows,
+        summary.books_count,
         mar_rows
     )
 }
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
-    let mut handles = Vec::with_capacity(7 + KAMBI_VERIFIED_SKINS.len());
+    let mut handles = Vec::with_capacity(10 + KAMBI_VERIFIED_SKINS.len());
     {
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_fanduel(&c, fd_deep_events).await }));
@@ -203,6 +209,18 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
     {
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_betopenly(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_bovada(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_smarkets(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_underdog(&c).await }));
     }
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
@@ -266,7 +284,7 @@ async fn cmd_once(out_dir: PathBuf) {
         serde_json::to_string_pretty(&serde_json::json!({
             "runtime": summary.runtime,
             "peak_rss_mib": summary.peak_rss_mib,
-            "total_wall_ms_all_6_books": summary.total_wall_ms,
+            "total_wall_ms_all_books": summary.total_wall_ms,
             "books_count": summary.books_count,
             "total_offers_all_books": summary.total_offers_all_books,
             "shared_events_count": summary.shared_events_count,
@@ -396,7 +414,49 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         }));
     }
 
-    // Zero-sleep back-to-back Kambi shared-engine loops (8 verified books!)
+    // Zero-sleep back-to-back Bovada loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_bovada(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Smarkets loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_smarkets(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Underdog DFS (isolated) loop
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_underdog(&c).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Kambi shared-engine loops (18 verified books!)
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
         let tr = tracker.clone();
@@ -492,8 +552,9 @@ async fn run_cloud_actor_daemon() {
     let hub_tok = std::env::var("HUB_PUSH_TOKEN").ok();
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
 
+    let total_books = 10 + KAMBI_VERIFIED_SKINS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon (15 books, 8 shared engines, port={port}, hub_push={})...",
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon ({total_books} books, 11 shared engines, port={port}, hub_push={})...",
         hub_url.is_some()
     );
 
@@ -554,6 +615,9 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_betonline(&c));
     spawn_actor!(c, scrape_prophetx(&c, 35));
     spawn_actor!(c, scrape_betopenly(&c));
+    spawn_actor!(c, scrape_bovada(&c));
+    spawn_actor!(c, scrape_smarkets(&c));
+    spawn_actor!(c, scrape_underdog(&c));
     for skin in KAMBI_VERIFIED_SKINS {
         let sk = skin.clone();
         let c = client.clone();
