@@ -18,6 +18,7 @@ use crate::delta::{push_deltas_to_hub, DeltaTracker};
 use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::engines::{
+    altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
     bovada::scrape_bovada,
@@ -26,7 +27,10 @@ use crate::engines::{
     kalshi::scrape_kalshi,
     kambi::{scrape_kambi_skin, KAMBI_VERIFIED_SKINS},
     matchbook::scrape_matchbook,
+    openbet_cms::{scrape_entain_cms, ENTAIN_CMS_BRANDS},
+    openbet_gateway::{scrape_openbet_gateway, OPENBET_GATEWAY_BRANDS},
     polymarket::scrape_polymarket,
+    prizepicks::scrape_prizepicks,
     prophetx::scrape_prophetx,
     smarkets::scrape_smarkets,
     underdog::scrape_underdog,
@@ -63,7 +67,9 @@ struct OnceProofSummary {
 }
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
-    let mut handles = Vec::with_capacity(10 + KAMBI_VERIFIED_SKINS.len());
+    let mut handles = Vec::with_capacity(
+        11 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len(),
+    );
     {
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_fanduel(&c, fd_deep_events).await }));
@@ -104,10 +110,29 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_underdog(&c).await }));
     }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_prizepicks(&c, 450).await }));
+    }
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
         let sk = skin.clone();
         handles.push(tokio::spawn(async move { scrape_kambi_skin(&c, &sk).await }));
+    }
+    for brand in ALTENAR_VERIFIED_BRANDS {
+        let c = client.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move { scrape_altenar_brand(&c, &b).await }));
+    }
+    for brand in OPENBET_GATEWAY_BRANDS {
+        let c = client.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move { scrape_openbet_gateway(&c, &b).await }));
+    }
+    for brand in ENTAIN_CMS_BRANDS {
+        let c = client.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move { scrape_entain_cms(&c, &b).await }));
     }
     let mut out = Vec::with_capacity(handles.len());
     for h in handles {
@@ -157,7 +182,7 @@ async fn cmd_once(out_dir: PathBuf) {
     let explorer_snap = build_explorer_snapshot(
         summary.generated_at.clone(),
         summary.runtime.clone(),
-        "ONCE_PROOF_28_BOOKS".to_string(),
+        "ONCE_PROOF_36_BOOKS".to_string(),
         summary.peak_rss_mib,
         summary.total_wall_ms,
         summary.telemetry.clone(),
@@ -368,6 +393,63 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         }));
     }
 
+    // Zero-sleep back-to-back Altenar shared-engine loops (3 verified brands!)
+    for brand in ALTENAR_VERIFIED_BRANDS {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_altenar_brand(&c, &b).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back OpenBet Gateway v3 loops (2 verified brands!)
+    for brand in OPENBET_GATEWAY_BRANDS {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_openbet_gateway(&c, &b).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Zero-sleep back-to-back Entain CMS loops (2 verified brands!)
+    for brand in ENTAIN_CMS_BRANDS {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        let b = brand.clone();
+        handles.push(tokio::spawn(async move {
+            while Instant::now() < deadline {
+                let res = scrape_entain_cms(&c, &b).await;
+                tr.lock().unwrap().ingest(&res.offers);
+                st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+            }
+        }));
+    }
+
+    // Polite single-pass PrizePicks soak actor (honors 20s cache TTL & RateLimit: 0!)
+    {
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = stats.clone();
+        handles.push(tokio::spawn(async move {
+            let res = scrape_prizepicks(&c, 500).await;
+            tr.lock().unwrap().ingest(&res.offers);
+            st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
+        }));
+    }
+
     for h in handles {
         let _ = h.await;
     }
@@ -447,9 +529,9 @@ async fn run_cloud_actor_daemon() {
     let hub_tok = std::env::var("HUB_PUSH_TOKEN").ok();
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
 
-    let total_books = 10 + KAMBI_VERIFIED_SKINS.len();
+    let total_books = 11 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 11 shared engines, port={port}, hub_push={})...",
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 15 shared engines, port={port}, hub_push={})...",
         hub_url.is_some()
     );
 
@@ -473,7 +555,7 @@ async fn run_cloud_actor_daemon() {
         });
     }
 
-    // Spawn 28 completely independent zero-sleep book actors (ZERO barrier sync!)
+    // Spawn 36 completely independent cloud book actors (ZERO barrier sync!)
     macro_rules! spawn_actor {
         ($c_ident:ident, $call:expr) => {{
             let $c_ident = client.clone();
@@ -509,15 +591,15 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_bovada(&c));
     spawn_actor!(c, scrape_smarkets(&c));
     spawn_actor!(c, scrape_underdog(&c));
-    for skin in KAMBI_VERIFIED_SKINS {
-        let sk = skin.clone();
+    // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts)
+    {
         let c = client.clone();
         let tr = tracker.clone();
         let st = store.clone();
         let tx_c = tx.clone();
         tokio::spawn(async move {
             loop {
-                let res = scrape_kambi_skin(&c, &sk).await;
+                let res = scrape_prizepicks(&c, 1000).await;
                 let deltas = tr.lock().unwrap().ingest(&res.offers);
                 {
                     let mut s = st.lock().unwrap();
@@ -529,8 +611,25 @@ async fn run_cloud_actor_daemon() {
                 if !deltas.is_empty() {
                     let _ = tx_c.try_send(deltas);
                 }
+                tokio::time::sleep(Duration::from_secs(35)).await;
             }
         });
+    }
+    for skin in KAMBI_VERIFIED_SKINS {
+        let sk = skin.clone();
+        spawn_actor!(c, scrape_kambi_skin(&c, &sk));
+    }
+    for brand in ALTENAR_VERIFIED_BRANDS {
+        let b = brand.clone();
+        spawn_actor!(c, scrape_altenar_brand(&c, &b));
+    }
+    for brand in OPENBET_GATEWAY_BRANDS {
+        let b = brand.clone();
+        spawn_actor!(c, scrape_openbet_gateway(&c, &b));
+    }
+    for brand in ENTAIN_CMS_BRANDS {
+        let b = brand.clone();
+        spawn_actor!(c, scrape_entain_cms(&c, &b));
     }
 
     serve_explorer_http(port, started_at, current_rss_mib, tracker, store).await;

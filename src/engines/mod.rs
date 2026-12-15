@@ -1,3 +1,4 @@
+pub mod altenar;
 pub mod betonline;
 pub mod betopenly;
 pub mod bovada;
@@ -5,7 +6,10 @@ pub mod fanduel;
 pub mod kalshi;
 pub mod kambi;
 pub mod matchbook;
+pub mod openbet_cms;
+pub mod openbet_gateway;
 pub mod polymarket;
+pub mod prizepicks;
 pub mod prophetx;
 pub mod smarkets;
 pub mod underdog;

@@ -468,7 +468,7 @@ tr.clickable:hover {{ background: rgba(245, 185, 66, 0.07); cursor: pointer; }}
 <div class="tabs">
   <button class="pill-btn active" data-tab="markets" onclick="setTab('markets')">⚡ MARKETS &amp; LIQUIDITY</button>
   <button class="pill-btn" data-tab="steam" onclick="setTab('steam')">🔥 LIMIT-RAISE STEAM &amp; DELTAS</button>
-  <button class="pill-btn" data-tab="matrix" onclick="setTab('matrix')">📊 28 BOOKS × FAMILIES MATRIX</button>
+  <button class="pill-btn" data-tab="matrix" onclick="setTab('matrix')">📊 BOOKS × FAMILIES MATRIX</button>
   <button class="pill-btn" data-tab="telemetry" onclick="setTab('telemetry')">⚙️ ENGINE TELEMETRY</button>
 </div>
 
@@ -625,7 +625,7 @@ function renderAll() {{
 
   const rssPerBook = SNAP.books_count > 0 ? (SNAP.peak_rss_mib / SNAP.books_count).toFixed(2) : '0';
   document.getElementById('kpi-bar').innerHTML = [
-    ['Live Rust Books', SNAP.books_count, '11 shared engines', 'ok'],
+    ['Live Rust Books', SNAP.books_count, '15 shared engines', 'ok'],
     ['Total Live Offers', SNAP.total_offers_all_books.toLocaleString(), `${{SNAP.market_families_discovered}} market families`, 'ok'],
     ['Married Offers', SNAP.married_offers_count.toLocaleString(), `${{SNAP.shared_events_count.toLocaleString()}} shared events`, 'gold'],
     ['Live $ Liquidity', SNAP.total_limit_quotes.toLocaleString(), 'Exchanges w/ depth', 'cyan'],
