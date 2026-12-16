@@ -131,18 +131,28 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_betr_au(&c).await }));
     }
+    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
         let sk = skin.clone();
+        let sem = kambi_sem.clone();
         // Pull deep player props, team props, alt lines & futures on flagship US Kambi skins (`ballybet`, `betrivers_pa`)
-        // in --once proof (and across all skins in --daemon mode!) without flooding Kambi CDN burst limits.
+        // in --once proof (and across key skins in --daemon mode!) without flooding Kambi CDN burst limits.
         let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa") { 8 } else { 0 };
-        handles.push(tokio::spawn(async move { scrape_kambi_skin(&c, &sk, deep_n).await }));
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            scrape_kambi_skin(&c, &sk, deep_n).await
+        }));
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
         let c = client.clone();
         let b = brand.clone();
-        handles.push(tokio::spawn(async move { scrape_altenar_brand(&c, &b).await }));
+        let sem = altenar_sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            scrape_altenar_brand(&c, &b).await
+        }));
     }
     for brand in OPENBET_GATEWAY_BRANDS {
         let c = client.clone();
@@ -202,7 +212,7 @@ async fn cmd_once(out_dir: PathBuf) {
     let explorer_snap = build_explorer_snapshot(
         summary.generated_at.clone(),
         summary.runtime.clone(),
-        "ONCE_PROOF_39_BOOKS".to_string(),
+        "ONCE_PROOF_77_BOOKS".to_string(),
         summary.peak_rss_mib,
         summary.total_wall_ms,
         summary.telemetry.clone(),
@@ -666,14 +676,24 @@ async fn run_cloud_actor_daemon() {
             }
         });
     }
+    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
     for skin in KAMBI_VERIFIED_SKINS {
         let sk = skin.clone();
         let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
-        spawn_actor!(c, scrape_kambi_skin(&c, &sk, deep_n));
+        let sem = kambi_sem.clone();
+        spawn_actor!(c, async {
+            let _p = sem.acquire().await.ok();
+            scrape_kambi_skin(&c, &sk, deep_n).await
+        });
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
         let b = brand.clone();
-        spawn_actor!(c, scrape_altenar_brand(&c, &b));
+        let sem = altenar_sem.clone();
+        spawn_actor!(c, async {
+            let _p = sem.acquire().await.ok();
+            scrape_altenar_brand(&c, &b).await
+        });
     }
     for brand in OPENBET_GATEWAY_BRANDS {
         let b = brand.clone();

@@ -22,29 +22,53 @@ pub struct KambiSkin {
     pub book_name: &'static str,
     pub skin_code: &'static str,
     pub market: &'static str,
+    pub lang: &'static str,
+    pub host: &'static str,
 }
 
+const KAMBI_EU: &str = "eu-offering-api.kambicdn.com";
+const KAMBI_OC: &str = "oc-offering-api.kambicdn.com";
+const KAMBI_US: &str = "us.offering-api.kambicdn.com";
+
 pub const KAMBI_VERIFIED_SKINS: &[KambiSkin] = &[
-    // US Regulated Kambi Skins (7)
-    KambiSkin { book_name: "betrivers_pa", skin_code: "rsiuspa", market: "US" },
-    KambiSkin { book_name: "betrivers_nj", skin_code: "rsiusnj", market: "US" },
-    KambiSkin { book_name: "betrivers_ny", skin_code: "rsiusny", market: "US" },
-    KambiSkin { book_name: "betrivers_il", skin_code: "rsiusil", market: "US" },
-    KambiSkin { book_name: "betrivers_mi", skin_code: "rsiusmi", market: "US" },
-    KambiSkin { book_name: "betparx_pa", skin_code: "parxuspa", market: "US" },
-    KambiSkin { book_name: "betparx_md", skin_code: "parxusmd", market: "US" },
-    KambiSkin { book_name: "ballybet", skin_code: "bcsusaz", market: "US" },
-    // Canada & EU/UK/Nordic Kambi Skins (10)
-    KambiSkin { book_name: "betrivers_on", skin_code: "rsicaon", market: "CA" },
-    KambiSkin { book_name: "betuk", skin_code: "betuk", market: "GB" },
-    KambiSkin { book_name: "grosvenor", skin_code: "gruk", market: "GB" },
-    KambiSkin { book_name: "atg", skin_code: "atg", market: "SE" },
-    KambiSkin { book_name: "svenskaspel", skin_code: "svenskaspel", market: "SE" },
-    KambiSkin { book_name: "pmu", skin_code: "pmusportsfr", market: "FR" },
-    KambiSkin { book_name: "unibet_uk", skin_code: "ubuk", market: "GB" },
-    KambiSkin { book_name: "unibet_se", skin_code: "ubse", market: "SE" },
-    KambiSkin { book_name: "unibet_dk", skin_code: "ubdk", market: "DK" },
-    KambiSkin { book_name: "paf", skin_code: "paf", market: "ZZ" },
+    // US Regulated Kambi Skins (16)
+    KambiSkin { book_name: "betrivers_pa", skin_code: "rsiuspa", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_nj", skin_code: "rsiusnj", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_ny", skin_code: "rsiusny", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_il", skin_code: "rsiusil", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_mi", skin_code: "rsiusmi", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_co", skin_code: "rsiusco", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_va", skin_code: "rsiusva", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_in", skin_code: "rsiusin", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_ia", skin_code: "rsiusia", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_oh", skin_code: "rsiusoh", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_wv", skin_code: "rsiuswv", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_az", skin_code: "rsiusaz", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betrivers_md", skin_code: "rsiusmd", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betparx_pa", skin_code: "parxuspa", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "betparx_md", skin_code: "parxusmd", market: "US", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "ballybet", skin_code: "bcsusaz", market: "US", lang: "en_US", host: KAMBI_EU },
+    // Canada / LatAm / Australia Multi-Host Kambi Skins (5)
+    KambiSkin { book_name: "betrivers_on", skin_code: "rsicaon", market: "CA", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_on", skin_code: "leocaon", market: "CA-ON", lang: "en_CA", host: KAMBI_EU },
+    KambiSkin { book_name: "tabtouch", skin_code: "rwwawa", market: "AU", lang: "en_AU", host: KAMBI_OC },
+    KambiSkin { book_name: "unibet_au", skin_code: "ubau", market: "AU", lang: "en_AU", host: KAMBI_OC },
+    KambiSkin { book_name: "rushbet", skin_code: "rsico", market: "CO", lang: "es_CO", host: KAMBI_US },
+    // UK / EU / Nordic Kambi Skins (14)
+    KambiSkin { book_name: "betuk", skin_code: "betuk", market: "GB", lang: "en_GB", host: KAMBI_EU },
+    KambiSkin { book_name: "grosvenor", skin_code: "gruk", market: "GB", lang: "en_GB", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_gb", skin_code: "leoal", market: "GB", lang: "en_GB", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_nl", skin_code: "leonl", market: "NL", lang: "nl_NL", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_es", skin_code: "leoes", market: "ES", lang: "es_ES", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_it", skin_code: "leoit", market: "IT", lang: "it_IT", host: KAMBI_EU },
+    KambiSkin { book_name: "leovegas_ie", skin_code: "leoie", market: "IE", lang: "en_IE", host: KAMBI_EU },
+    KambiSkin { book_name: "atg", skin_code: "atg", market: "SE", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "svenskaspel", skin_code: "svenskaspel", market: "SE", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "pmu", skin_code: "pmusportsfr", market: "FR", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "unibet_uk", skin_code: "ubuk", market: "GB", lang: "en_GB", host: KAMBI_EU },
+    KambiSkin { book_name: "unibet_se", skin_code: "ubse", market: "SE", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "unibet_dk", skin_code: "ubdk", market: "DK", lang: "en_US", host: KAMBI_EU },
+    KambiSkin { book_name: "paf", skin_code: "paf", market: "ZZ", lang: "en_US", host: KAMBI_EU },
 ];
 
 fn is_masked_kambi_403(bytes: &[u8]) -> bool {
@@ -201,7 +225,7 @@ const KAMBI_FUTURES_SPORTS: &[(&str, &str)] = &[
 pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_events: usize) -> BookCycleResult {
     let t0 = Instant::now();
     let observed_ms = Utc::now().timestamp_millis();
-    let base = format!("https://eu-offering-api.kambicdn.com/offering/v2018/{}", skin.skin_code);
+    let base = format!("https://{}/offering/v2018/{}", skin.host, skin.skin_code);
 
     let mut raw_bytes = 0usize;
     let mut http_reqs = 0usize;
@@ -209,7 +233,7 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
     let mut masked_geo = false;
     let mut sport_slugs: Vec<(String, String)> = Vec::new();
 
-    let grp_url = format!("{base}/group.json?lang=en_US&market={}", skin.market);
+    let grp_url = format!("{base}/group.json?lang={}&market={}", skin.lang, skin.market);
     if let Ok(resp) = client.get(&grp_url).send().await {
         http_reqs += 1;
         if let Ok(bs) = resp.bytes().await {
@@ -239,8 +263,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
             let base = base.clone();
             let book = skin.book_name;
             let market = skin.market;
+            let lang = skin.lang;
             async move {
-                let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang=en_US&market={market}&useCombined=true&useCombinedLive=true");
+                let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang={lang}&market={market}&useCombined=true&useCombinedLive=true");
                 let resp = client.get(&url).send().await?;
                 if !resp.status().is_success() {
                     return Err(format!("HTTP {}", resp.status().as_u16()).into());
@@ -293,8 +318,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 let base = base.clone();
                 let book = skin.book_name;
                 let market = skin.market;
+                let lang = skin.lang;
                 async move {
-                    let url = format!("{base}/listView/{term}/all/all/all/competitions.json?lang=en_US&market={market}");
+                    let url = format!("{base}/listView/{term}/all/all/all/competitions.json?lang={lang}&market={market}");
                     let resp = client.get(&url).send().await?;
                     if !resp.status().is_success() {
                         return Err(format!("HTTP {}", resp.status().as_u16()).into());
@@ -354,8 +380,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 let base = base.clone();
                 let book = skin.book_name;
                 let market = skin.market;
+                let lang = skin.lang;
                 async move {
-                    let url = format!("{base}/betoffer/event/{eid}.json?lang=en_US&market={market}&includeParticipants=true");
+                    let url = format!("{base}/betoffer/event/{eid}.json?lang={lang}&market={market}&includeParticipants=true");
                     let resp = client.get(&url).send().await?;
                     if !resp.status().is_success() {
                         return Err(format!("HTTP {}", resp.status().as_u16()).into());

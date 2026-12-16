@@ -31,9 +31,32 @@ pub struct AltenarBrand {
 }
 
 pub const ALTENAR_VERIFIED_BRANDS: &[AltenarBrand] = &[
+    // Baseline 3 OC-W11-1 verified brands
     AltenarBrand { book_name: "winpot", integration: "winpot.mx", country_code: "MX", culture: "en-GB", tz_offset: -360 },
     AltenarBrand { book_name: "nairabet", integration: "nairabet", country_code: "NG", culture: "en-GB", tz_offset: -60 },
     AltenarBrand { book_name: "doradobet", integration: "doradobet", country_code: "PE", culture: "en-GB", tz_offset: 300 },
+    // NEW OC-W11-3 verified brands (21/21 HTTP 200 valid JSON with events > 0)
+    AltenarBrand { book_name: "team_mexico", integration: "teammexicobets", country_code: "MX", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "golden_palace", integration: "goldenpalace", country_code: "BE", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "sportzino", integration: "sportzino", country_code: "US", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "quickbet", integration: "quickbet", country_code: "GB", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "allbritish_casino", integration: "allbritishcasino", country_code: "GB", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "pub_casino", integration: "pubcasino", country_code: "GB", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "lottoland", integration: "ltlint", country_code: "GB", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "sevenbet", integration: "7bet", country_code: "LT", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "dazn_bet", integration: "daznbet", country_code: "CA", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "starcasino", integration: "starcasino.be", country_code: "BE", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "everbet", integration: "everbet", country_code: "BG", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "fastbet", integration: "fastbet", country_code: "IT", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "campobet", integration: "campobet", country_code: "DE", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "palms_bet", integration: "palmsbet.com", country_code: "BG", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "jokerbet", integration: "jokerbet", country_code: "MX", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "merkur_xtip", integration: "merkurxtip", country_code: "DE", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "arena_plus", integration: "arenaplus", country_code: "PH", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "casinobud", integration: "casinobud", country_code: "GB", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "strendus", integration: "strendus", country_code: "MX", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "betsul", integration: "betsul", country_code: "BR", culture: "en-GB", tz_offset: 0 },
+    AltenarBrand { book_name: "estrelabet", integration: "estrelabet", country_code: "BR", culture: "en-GB", tz_offset: 0 },
 ];
 
 // Core Altenar numeric sportIds (66=Soccer, 67=Basketball, 68=Tennis, 70=Ice Hockey, 75=American Football, 76=Baseball)
