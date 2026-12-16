@@ -269,6 +269,7 @@ pub async fn scrape_novig(client: &Client, max_market_pages: usize) -> BookCycle
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: "exchange_binary".to_string(),
+                    selection_id_raw: oid.to_string(),
                     selection_raw: sel_raw,
                     handicap: hcp,
                     price_decimal: (dec * 10000.0).round() / 10000.0,

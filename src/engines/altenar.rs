@@ -198,6 +198,7 @@ pub fn parse_altenar_upcoming(book: &str, val: &Value, default_sport: &str, obse
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: rule.clone(),
+                    selection_id_raw: oid.to_string(),
                     selection_raw: sel_raw,
                     handicap: hcp,
                     price_decimal: (dec * 10000.0).round() / 10000.0,

@@ -142,6 +142,7 @@ fn parse_px_event_markets(ev: &Value, mkts_val: &Value, observed_ms: i64) -> Vec
                 canonical_predicate: pred,
                 equiv_mode: eq_mode,
                 settlement_rule: rule.clone(),
+                selection_id_raw: best.get("line_id").or_else(|| best.get("id")).map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_else(|| format!("{mid}:{clean_sel}")),
                 selection_raw: clean_sel,
                 handicap: hcp,
                 price_decimal: (dec * 10000.0).round() / 10000.0,

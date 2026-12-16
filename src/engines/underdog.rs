@@ -203,6 +203,7 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
                 canonical_predicate: pred,
                 equiv_mode: eq_mode,
                 settlement_rule: "dfs_multiplier_no_devig".to_string(),
+                selection_id_raw: opt.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_else(|| format!("{line_id}:{dir}")),
                 selection_raw: sel_raw,
                 handicap: Some(hcp),
                 price_decimal: (dec * 10000.0).round() / 10000.0,

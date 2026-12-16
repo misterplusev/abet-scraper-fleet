@@ -156,6 +156,7 @@ mod tests {
             equiv_mode: "exact".to_string(),
             settlement_rule: "incl_ot".to_string(),
             selection_raw: "A".to_string(),
+            selection_id_raw: "sel_a".to_string(),
             handicap: None,
             price_decimal: dec,
             price_american: Some(-110),

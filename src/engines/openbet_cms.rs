@@ -172,6 +172,7 @@ fn parse_cms_page(book: &str, val: &Value, default_sport: &str, observed_ms: i64
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: rule.clone(),
+                    selection_id_raw: out.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
                     selection_raw: sel_raw,
                     handicap: None,
                     price_decimal: (dec * 10000.0).round() / 10000.0,

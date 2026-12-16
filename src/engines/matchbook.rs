@@ -128,6 +128,7 @@ fn parse_events(events: &[Value], sport_name: &str, observed_ms: i64) -> Vec<Can
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: rule.clone(),
+                    selection_id_raw: r.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
                     selection_raw: sel_raw,
                     handicap: hcp,
                     price_decimal: (best_dec * 10000.0).round() / 10000.0,

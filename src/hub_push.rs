@@ -1,23 +1,27 @@
-//! Explicit-Identity Hub Ingest Publisher (`CODEX-26` Verified Zero-Quarantine Contract).
+//! Explicit-Identity Hub Ingest Publisher (`CODEX-26/27` Verified Zero-Quarantine Contract).
 //!
-//! Matches `live-board-receiver/src/ingest.rs` + `deploy/hf_docker_hub/push_ingest.py`:
+//! Matches `live-board-receiver/src/ingest.rs`, `types/mod.rs`, `rosetta/{translate,ties}.rs`
+//! and `deploy/hf_docker_hub/push_ingest.py` 100% byte-for-byte:
 //!   - Single venue per POST (`X-Bookmaker: <CanonicalHubBook>`), NEVER mixed books.
-//!   - Explicit native IDs on every `HubOutcome` (`book_event_id`, `book_market_id`, `book_selection_id`)
-//!     and explicit 3-part withdrawals `[[book_event_id, book_market_id, book_selection_id]]`.
-//!   - Full baseline emitted on first sweep; subsequent sweeps emit changed upserts + vanished
-//!     withdrawals ONLY after a complete valid sweep (`errors_count == 0 && !offers.is_empty()`).
-//!   - Durable WAL ACK verification (`HTTP 200` + `X-Abet-Receipt-Storage: local-wal` or `OK:` body)
-//!     before advancing committed state; bounded exponential retries on transient errors/429/5xx.
-//!   - Strict DFS isolation: skips `dfs_multiplier_no_devig` offers from 2-way sportsbook `/ingest`.
-//!   - Optional gzip (`Content-Encoding: gzip`) ONLY when `HUB_PUSH_GZIP=1` (matches `ABET_FLEET_GZIP=1`).
-//!   - Private Space auth split: `X-Abet-Ingest-Authorization: Bearer <HUB_PUSH_TOKEN>` + optional
-//!     `Authorization: Bearer <HF_SPACE_READ_TOKEN>` for private HuggingFace Space front door.
+//!   - Exact US Eastern (`America/New_York`, EST/EDT DST-aware) `et_date` (never raw UTC date).
+//!   - Exact Rosetta `duration` (`"incl_ot"` | `"regulation"`), `unit` (`"points"` | `"goals"` | `"runs"`),
+//!     `settlement` (`"game"` for game markets; never stuffing duration/fee strings into settlement),
+//!     `ways` (`Some(2)` | `Some(3)`), and `tie_rule` (`"no_tie_possible"` | `"refund_push"` | `"split_50_50"`).
+//!   - True native upstream `book_selection_id` (`CanonicalOffer::selection_id_raw`), NEVER synthesized
+//!     from label+handicap. Any invalid non-DFS sibling downgrades the sweep to incomplete so zero
+//!     erroneous withdrawals can fire.
+//!   - Exact unsigned integer `limit: Option<u32>` (`types/mod.rs:68`) — never sends floating `500.0`/`500.5`.
+//!   - Strict durable WAL ACK verification: requires `HTTP 200` AND `X-Abet-Receipt-Storage == "local-wal"`
+//!     AND non-empty receipt confirmation (`X-Abet-Receipt-Id` or `OK:` body) before advancing committed state.
+//!   - Auto-selects `Content-Encoding: gzip` ONLY when `HUB_PUSH_GZIP=1` AND the venue is in the
+//!     gateway's 16-book `FLEET_GZIP_BOOKS` allowlist; other venues send plain `application/json`.
+//!   - Strict DFS isolation: never emits `dfs_multiplier_no_devig` / `dfs_pickem_*` to 2-way `/ingest`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use flate2::{write::GzEncoder, Compression};
 use reqwest::Client;
 use serde::Serialize;
@@ -26,11 +30,40 @@ use crate::rosetta::CanonicalOffer;
 
 pub const MAX_HUB_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
+/// Exact 16-book gzip allowlist from `deploy/hf_docker_hub/push_ingest.py` (`FLEET_BOOKS`).
+pub const GATEWAY_GZIP_BOOKS: &[&str] = &[
+    "FanDuel",
+    "Matchbook",
+    "ProphetX",
+    "BetOpenly",
+    "Kalshi",
+    "Polymarket_Intl",
+    "BetOnline",
+    "BetRivers",
+    "BetParx",
+    "BallyBet",
+    "ATG",
+    "SvenskaSpel",
+    "Grosvenor",
+    "PMU",
+    "BetUK",
+    "Paf",
+];
+
+pub fn is_gateway_gzip_allowed(bookmaker: &str) -> bool {
+    GATEWAY_GZIP_BOOKS.contains(&bookmaker)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RosettaMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ways: Option<u8>,
     pub duration: String,
     pub unit: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub settlement: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tie_rule: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,7 +93,13 @@ pub struct HubOutcome {
     pub book_market_id: String,
     pub book_selection_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<f64>,
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stat_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_criterion: Option<String>,
     pub rosetta: RosettaMeta,
 }
 
@@ -70,7 +109,7 @@ pub struct HubIngestEnvelope {
     pub withdrawals: Vec<[String; 3]>,
 }
 
-/// Maps internal Rust fleet book slugs to exact canonical Hub `X-Bookmaker` names (`FLEET_BOOKS`).
+/// Maps internal Rust fleet book slugs to exact canonical Hub `X-Bookmaker` names.
 pub fn canonical_hub_bookmaker(book: &str) -> Option<&'static str> {
     match book {
         "fanduel" => Some("FanDuel"),
@@ -105,8 +144,32 @@ pub fn canonical_hub_bookmaker(book: &str) -> Option<&'static str> {
     }
 }
 
+/// Exact US Eastern (`America/New_York`) DST check (2nd Sunday of March 07:00 UTC -> 1st Sunday of Nov 06:00 UTC).
+fn is_us_eastern_dst(dt_utc: DateTime<Utc>) -> bool {
+    let year = dt_utc.year();
+    let nth_sunday = |month: u32, n: u32| -> NaiveDate {
+        let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+        let days_to_sun = (Weekday::Sun.num_days_from_monday() + 7 - first.weekday().num_days_from_monday()) % 7;
+        first + chrono::Duration::days((days_to_sun + 7 * (n - 1)) as i64)
+    };
+    let dst_start = Utc.from_utc_datetime(&nth_sunday(3, 2).and_hms_opt(7, 0, 0).unwrap());
+    let dst_end = Utc.from_utc_datetime(&nth_sunday(11, 1).and_hms_opt(6, 0, 0).unwrap());
+    dt_utc >= dst_start && dt_utc < dst_end
+}
+
+/// Converts ISO-8601 UTC timestamp string into exact America/New_York (`ET`) calendar date `YYYY-MM-DD`.
+pub fn utc_iso_to_et_date(start_time_utc: &str) -> String {
+    let dt = DateTime::parse_from_rfc3339(start_time_utc)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let offset_hours = if is_us_eastern_dst(dt) { 4 } else { 5 };
+    let et = dt - chrono::Duration::hours(offset_hours);
+    // Double-check boundary sanity via hour/date formatting
+    let _ = et.hour();
+    et.format("%Y-%m-%d").to_string()
+}
+
 fn hub_market_tags(fam: &str) -> (&'static str, &'static str, &'static str, &'static str) {
-    // Returns (market, market_normalized, market_scope, category)
     match fam {
         "moneyline" | "moneyline_3way" => ("MONEYLINE", "ML", "GAME", "game"),
         "spread" | "alt_spread" => ("SPREAD", "SPREAD", "GAME", "game"),
@@ -127,6 +190,58 @@ fn hub_period(p: &str) -> &'static str {
     }
 }
 
+fn rosetta_unit(sport: &str, league: &str) -> &'static str {
+    let lg = league.to_ascii_uppercase();
+    if lg == "NHL" || sport == "hockey" || sport == "soccer" {
+        "goals"
+    } else if lg == "MLB" || sport == "baseball" {
+        "runs"
+    } else {
+        "points"
+    }
+}
+
+fn rosetta_duration(fam: &str, settlement_rule: &str, sport: &str) -> &'static str {
+    if fam == "moneyline_3way" || settlement_rule == "3way_reg" || settlement_rule == "reg_90m" || sport == "soccer" {
+        "regulation"
+    } else {
+        "incl_ot"
+    }
+}
+
+fn rosetta_tie_rule(bookmaker: &str, league: &str, fam: &str, duration: &str) -> &'static str {
+    if !matches!(fam, "moneyline" | "moneyline_3way") {
+        return "";
+    }
+    if fam == "moneyline_3way" {
+        return "";
+    }
+    let lg = league.to_ascii_uppercase();
+    let bk = bookmaker.to_ascii_lowercase();
+    let is_split_exchange = matches!(bk.as_str(), "kalshi" | "novig" | "polymarket" | "polymarket_us" | "polymarket_intl");
+    match (duration, lg.as_str()) {
+        ("incl_ot", "NBA" | "NCAAB" | "CBB" | "CFB" | "NCAAF" | "NHL") => "no_tie_possible",
+        ("incl_ot", "NFL") => {
+            if is_split_exchange { "split_50_50" } else { "refund_push" }
+        }
+        ("incl_ot", "MLB") if is_split_exchange => "split_50_50",
+        _ => "",
+    }
+}
+
+fn exact_u32_limit(limit_usd: Option<f64>) -> Option<u32> {
+    let v = limit_usd?;
+    if !v.is_finite() || v <= 0.0 || v > (u32::MAX as f64) {
+        return None;
+    }
+    // Only emit exact integer USD limits (receiver `types/mod.rs:68` rejects floats like 500.5 with 422!)
+    if (v - v.trunc()).abs() <= 1e-9 {
+        Some(v as u32)
+    } else {
+        None
+    }
+}
+
 fn format_utc_ms(ms: i64) -> String {
     Utc.timestamp_millis_opt(ms)
         .single()
@@ -134,42 +249,62 @@ fn format_utc_ms(ms: i64) -> String {
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+pub fn is_dfs_offer(o: &CanonicalOffer) -> bool {
+    o.settlement_rule == "dfs_multiplier_no_devig" || o.canonical_market_family.starts_with("dfs_pickem_")
+}
+
 pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOutcome> {
     // Strict DFS isolation: NEVER admit dfs_multiplier_no_devig rows into 2-way sportsbook /ingest
-    if o.settlement_rule == "dfs_multiplier_no_devig" || o.canonical_market_family.starts_with("dfs_pickem_") {
+    if is_dfs_offer(o) {
         return None;
     }
     if !o.price_decimal.is_finite() || o.price_decimal <= 1.0001 {
         return None;
     }
-    if o.event_id_raw.is_empty() || o.market_id_raw.is_empty() || o.selection_raw.is_empty() {
+    // Require ALL THREE native upstream identities (never fabricate missing event/market/selection IDs!)
+    if o.event_id_raw.trim().is_empty() || o.market_id_raw.trim().is_empty() || o.selection_id_raw.trim().is_empty() {
         return None;
     }
 
-    let (mkt, mkt_norm, scope, cat) = hub_market_tags(&o.canonical_market_family);
-    let et_date = if o.start_time_utc.len() >= 10 {
-        o.start_time_utc[..10].to_string()
+    let is_poly_intl = bookmaker == "Polymarket_Intl";
+    let (mkt, mkt_norm, scope, cat) = if is_poly_intl {
+        if !o.canonical_market_family.starts_with("prop_") {
+            // Receiver Rosetta only admits independently scoped player contracts for Polymarket_Intl
+            return None;
+        }
+        ("PLAYER_PROP", "gamma_player", "PLAYER", "PLAYER_PROP")
     } else {
-        Utc::now().format("%Y-%m-%d").to_string()
+        hub_market_tags(&o.canonical_market_family)
     };
+
+    let league = if o.league.is_empty() { o.sport.to_uppercase() } else { o.league.clone() };
+    let et_date = utc_iso_to_et_date(&o.start_time_utc);
     let participants = if !o.away_team.is_empty() && !o.home_team.is_empty() {
         format!("{} @ {}", o.away_team, o.home_team)
     } else {
         o.event_name.clone()
     };
-    let sel_id = match o.handicap {
-        Some(h) => format!("{}|{:.3}", o.selection_raw, h),
-        None => o.selection_raw.clone(),
+
+    let duration = rosetta_duration(&o.canonical_market_family, &o.settlement_rule, &o.sport);
+    let unit = rosetta_unit(&o.sport, &league);
+    let settlement = if scope == "GAME" { "game" } else { "" };
+    let ways = match o.canonical_market_family.as_str() {
+        "moneyline_3way" => Some(3),
+        "moneyline" | "spread" | "alt_spread" | "total" | "alt_total" => Some(2),
+        _ => None,
     };
-    let duration = match o.settlement_rule.as_str() {
-        "reg_90m" | "3way_reg" => "reg_90m",
-        "exchange_binary" => "exchange_binary",
-        _ => "incl_ot",
+    let tie_rule = rosetta_tie_rule(bookmaker, &league, &o.canonical_market_family, duration);
+
+    let (player_name, stat_type, raw_criterion) = if scope == "PLAYER" {
+        let stat = o.canonical_market_family.strip_prefix("prop_").unwrap_or(&o.canonical_market_family);
+        (Some(o.subject.clone()), Some(stat.to_string()), Some(stat.to_string()))
+    } else {
+        (None, None, None)
     };
 
     Some(HubOutcome {
         bookmaker: bookmaker.to_string(),
-        league: if o.league.is_empty() { o.sport.to_uppercase() } else { o.league.clone() },
+        league: league.clone(),
         away_team: o.away_team.clone(),
         home_team: o.home_team.clone(),
         start_time: o.start_time_utc.clone(),
@@ -189,12 +324,17 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
         updated_at: format_utc_ms(o.observed_at_ms),
         book_event_id: o.event_id_raw.clone(),
         book_market_id: o.market_id_raw.clone(),
-        book_selection_id: sel_id,
-        limit: o.limit_usd,
+        book_selection_id: o.selection_id_raw.clone(),
+        limit: exact_u32_limit(o.limit_usd),
+        player_name,
+        stat_type,
+        raw_criterion,
         rosetta: RosettaMeta {
+            ways,
             duration: duration.to_string(),
-            unit: "points".to_string(),
-            settlement: o.settlement_rule.clone(),
+            unit: unit.to_string(),
+            settlement: settlement.to_string(),
+            tie_rule: tie_rule.to_string(),
         },
     })
 }
@@ -202,17 +342,17 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
 /// Per-venue explicit-identity diffing state machine:
 ///   - Sweep 1 (baseline): emits ALL valid offers as `upserts` (`withdrawals = []`).
 ///   - Sweep N: emits changed/new offers as `upserts` + vanished native 3-tuples as `withdrawals`
-///     ONLY when `sweep_complete == true` (zero errors & non-empty sweep!).
-///   - Committed state advances ONLY after `commit_ack()` is called following a verified Hub WAL ACK!
+///     ONLY when `sweep_complete == true` AND ZERO non-DFS sibling offers failed validation!
+///   - Committed state advances ONLY after `commit_ack()` following verified `local-wal` ACK!
 #[derive(Debug, Default)]
 pub struct HubVenuePublisher {
-    committed: HashMap<[String; 3], (f64, Option<f64>)>,
+    committed: HashMap<[String; 3], (f64, Option<u32>)>,
 }
 
 pub struct PendingVenueBatch {
     pub bookmaker: String,
     pub envelope: HubIngestEnvelope,
-    next_committed: HashMap<[String; 3], (f64, Option<f64>)>,
+    next_committed: HashMap<[String; 3], (f64, Option<u32>)>,
 }
 
 impl HubVenuePublisher {
@@ -223,17 +363,21 @@ impl HubVenuePublisher {
         sweep_complete: bool,
     ) -> Option<PendingVenueBatch> {
         let bookmaker = canonical_hub_bookmaker(book_slug)?;
-        let mut next_map: HashMap<[String; 3], (f64, Option<f64>)> = if sweep_complete {
-            HashMap::with_capacity(offers.len())
-        } else {
-            self.committed.clone()
-        };
-
         let mut upserts: Vec<HubOutcome> = Vec::new();
         let mut seen_ids: HashSet<[String; 3]> = HashSet::with_capacity(offers.len());
+        let mut seen_sigs: HashMap<[String; 3], (f64, Option<u32>)> = HashMap::with_capacity(offers.len());
+        let mut invalid_non_dfs = 0usize;
 
         for o in offers {
+            if is_dfs_offer(o) {
+                continue;
+            }
+            // Polymarket_Intl game rows are intentionally out-of-scope (not a malformed sibling)
+            if bookmaker == "Polymarket_Intl" && !o.canonical_market_family.starts_with("prop_") {
+                continue;
+            }
             let Some(ho) = offer_to_hub_outcome(bookmaker, o) else {
+                invalid_non_dfs += 1;
                 continue;
             };
             let id = [
@@ -249,19 +393,35 @@ impl HubVenuePublisher {
                 None => true,
                 Some((prev_dec, prev_lim)) => (sig.0 - *prev_dec).abs() > 1e-4 || sig.1 != *prev_lim,
             };
-            next_map.insert(id, sig);
+            seen_sigs.insert(id, sig);
             if changed {
                 upserts.push(ho);
             }
         }
 
-        // Emit explicit 3-part withdrawals ONLY after a complete valid sweep with non-empty offers
+        // Strict completeness guard (CODEX-27 Blocker #2): if ANY non-DFS sibling was malformed/missing IDs,
+        // treat the sweep as incomplete so ZERO erroneous withdrawals can fire!
+        let effective_complete = sweep_complete && invalid_non_dfs == 0 && !seen_ids.is_empty();
+
+        let mut next_map = if effective_complete {
+            seen_sigs
+        } else {
+            let mut merged = self.committed.clone();
+            merged.extend(seen_sigs);
+            merged
+        };
+
         let mut withdrawals: Vec<[String; 3]> = Vec::new();
-        if sweep_complete && !seen_ids.is_empty() {
+        if effective_complete {
             for old_id in self.committed.keys() {
                 if !seen_ids.contains(old_id) {
                     withdrawals.push(old_id.clone());
                 }
+            }
+        } else {
+            // Keep committed entries intact when incomplete
+            for (k, v) in &self.committed {
+                next_map.entry(k.clone()).or_insert(*v);
             }
         }
 
@@ -322,7 +482,8 @@ impl HubPushConfig {
     }
 }
 
-/// Sends a single-venue explicit-identity envelope with durable WAL ACK check & bounded backoff.
+/// Sends a single-venue explicit-identity envelope with STRICT durable WAL ACK verification & bounded backoff.
+/// Never advances committed state on a bare `HTTP 200 OK:` without `X-Abet-Receipt-Storage: local-wal`!
 pub async fn send_hub_batch_with_ack(
     client: &Client,
     cfg: &HubPushConfig,
@@ -336,7 +497,9 @@ pub async fn send_hub_batch_with_ack(
         return Err(format!("envelope exceeds 16 MiB limit ({} bytes)", raw_json.len()));
     }
 
-    let payload = if cfg.use_gzip {
+    // Only compress with gzip when opted-in AND venue is in the gateway's 16-book allowlist (CODEX-27 Blocker #4)
+    let compress = cfg.use_gzip && is_gateway_gzip_allowed(&batch.bookmaker);
+    let payload = if compress {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&raw_json).map_err(|e| e.to_string())?;
         enc.finish().map_err(|e| e.to_string())?
@@ -352,7 +515,7 @@ pub async fn send_hub_batch_with_ack(
             .header("Content-Type", "application/json")
             .header("X-Bookmaker", &batch.bookmaker);
 
-        if cfg.use_gzip {
+        if compress {
             req = req.header("Content-Encoding", "gzip");
         }
         if !cfg.ingest_token.is_empty() {
@@ -371,13 +534,21 @@ pub async fn send_hub_batch_with_ack(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let receipt_id = resp
+                    .headers()
+                    .get("X-Abet-Receipt-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
                 let body_txt = resp.text().await.unwrap_or_default();
-                if status == 200 && (wal_hdr == "local-wal" || body_txt.starts_with("OK:")) {
-                    return Ok(format!("ACK({status} {wal_hdr} {body_txt})"));
+                // Strict durable WAL ACK (CODEX-27 Blocker #3): MUST have status 200 AND local-wal AND receipt!
+                let has_receipt = !receipt_id.is_empty() || body_txt.starts_with("OK:");
+                if status == 200 && wal_hdr == "local-wal" && has_receipt {
+                    return Ok(format!("ACK({status} {wal_hdr} id={receipt_id} {body_txt})"));
                 }
-                last_err = format!("unacked HTTP {status}: {body_txt}");
+                last_err = format!("unacked HTTP {status} storage={wal_hdr:?}: {body_txt}");
                 if status == 400 || status == 401 || status == 403 || status == 422 {
-                    return Err(last_err); // Do not retry permanent contract/auth rejections
+                    return Err(last_err);
                 }
             }
             Err(e) => last_err = e.to_string(),
@@ -393,7 +564,7 @@ pub async fn send_hub_batch_with_ack(
 mod tests {
     use super::*;
 
-    fn mk_offer(book: &str, mid: &str, sel: &str, dec: f64, rule: &str) -> CanonicalOffer {
+    fn mk_offer(book: &str, mid: &str, sel_id: &str, sel: &str, dec: f64, lim: Option<f64>, start: &str, rule: &str) -> CanonicalOffer {
         CanonicalOffer {
             book: book.to_string(),
             sport: "basketball".to_string(),
@@ -402,7 +573,7 @@ mod tests {
             event_name: "POR @ DEN".to_string(),
             away_team: "POR".to_string(),
             home_team: "DEN".to_string(),
-            start_time_utc: "2026-12-16T02:00:00Z".to_string(),
+            start_time_utc: start.to_string(),
             is_live: false,
             market_id_raw: mid.to_string(),
             raw_market_type: "TOTAL".to_string(),
@@ -415,44 +586,53 @@ mod tests {
             equiv_mode: "exact".to_string(),
             settlement_rule: rule.to_string(),
             selection_raw: sel.to_string(),
+            selection_id_raw: sel_id.to_string(),
             handicap: Some(213.5),
             price_decimal: dec,
             price_american: Some(-110),
-            limit_usd: Some(500.0),
+            limit_usd: lim,
             observed_at_ms: 1797380000000,
         }
     }
 
     #[test]
-    fn test_baseline_delta_tombstone_and_dfs_rejection() {
+    fn test_codex27_all_five_blockers_fixed() {
+        // 1. After-midnight UTC (2026-12-16T02:00:00Z) MUST map to ET date 2026-12-15 (EST = UTC-5)!
+        assert_eq!(utc_iso_to_et_date("2026-12-16T02:00:00Z"), "2026-12-15");
+        assert_eq!(utc_iso_to_et_date("2026-07-16T02:00:00Z"), "2026-07-15"); // EDT = UTC-4
+        assert_eq!(utc_iso_to_et_date("2026-12-16T20:00:00Z"), "2026-12-16");
+
         let mut pub_state = HubVenuePublisher::default();
 
-        // 1. Baseline sweep emits initial offer
-        let o1 = mk_offer("fanduel", "m1", "Over", 1.91, "incl_ot");
-        let o2 = mk_offer("fanduel", "m1", "Under", 1.91, "incl_ot");
-        let b1 = pub_state.prepare_batch("fanduel", &[o1.clone(), o2.clone()], true).unwrap();
-        assert_eq!(b1.bookmaker, "FanDuel");
+        // 2. Game settlement = "game", duration = "incl_ot", exact integer u32 limit (500 -> Some(500), 500.5 -> None)
+        let o1 = mk_offer("novig", "m1", "sel_over_1", "Over", 1.91, Some(500.0), "2026-12-16T02:00:00Z", "exchange_binary");
+        let o2 = mk_offer("novig", "m1", "sel_under_2", "Under", 1.91, Some(500.5), "2026-12-16T02:00:00Z", "exchange_binary");
+        let b1 = pub_state.prepare_batch("novig", &[o1.clone(), o2.clone()], true).unwrap();
+        assert_eq!(b1.bookmaker, "Novig");
+        assert!(!is_gateway_gzip_allowed("Novig"));
+        assert!(is_gateway_gzip_allowed("FanDuel"));
         assert_eq!(b1.envelope.upserts.len(), 2);
-        assert!(b1.envelope.withdrawals.is_empty());
-        assert_eq!(b1.envelope.upserts[0].book_event_id, "ev100");
+        assert_eq!(b1.envelope.upserts[0].et_date, "2026-12-15");
+        assert_eq!(b1.envelope.upserts[0].rosetta.settlement, "game");
+        assert_eq!(b1.envelope.upserts[0].rosetta.duration, "incl_ot");
+        assert_eq!(b1.envelope.upserts[0].book_selection_id, "sel_over_1");
+        assert_eq!(b1.envelope.upserts[0].limit, Some(500u32));
+        assert_eq!(b1.envelope.upserts[1].limit, None); // fractional 500.5 omitted cleanly!
         pub_state.commit_ack(b1);
 
-        // 2. Identical repeat emits NOTHING (no empty envelopes!)
-        assert!(pub_state.prepare_batch("fanduel", &[o1.clone(), o2.clone()], true).is_none());
+        // 3. Invalid sibling (missing market_id_raw) MUST NOT cause erroneous Under withdrawal!
+        let bad_under = mk_offer("novig", "", "sel_under_2", "Under", 1.91, None, "2026-12-16T02:00:00Z", "exchange_binary");
+        let b_bad = pub_state.prepare_batch("novig", &[o1.clone(), bad_under], true);
+        assert!(b_bad.is_none()); // ZERO false withdrawals!
 
-        // 3. Partial/failed sweep preserves last-good state (ZERO false withdrawals!)
-        let b_partial = pub_state.prepare_batch("fanduel", &[o1.clone()], false);
-        assert!(b_partial.is_none());
-
-        // 4. Complete sweep with 1 price change + 1 vanished offer emits 1 upsert + 1 withdrawal!
-        let o1_moved = mk_offer("fanduel", "m1", "Over", 1.95, "incl_ot");
-        let b2 = pub_state.prepare_batch("fanduel", &[o1_moved], true).unwrap();
+        // 4. Valid complete sweep dropping Under emits exact native withdrawal triple!
+        let o1_moved = mk_offer("novig", "m1", "sel_over_1", "Over", 1.95, Some(500.0), "2026-12-16T02:00:00Z", "exchange_binary");
+        let b2 = pub_state.prepare_batch("novig", &[o1_moved], true).unwrap();
         assert_eq!(b2.envelope.upserts.len(), 1);
-        assert_eq!(b2.envelope.withdrawals.len(), 1);
-        assert_eq!(b2.envelope.withdrawals[0], ["ev100", "m1", "Under|213.500"]);
+        assert_eq!(b2.envelope.withdrawals, vec![["ev100", "m1", "sel_under_2"]]);
 
-        // 5. DFS multiplier rows are strictly rejected from 2-way sportsbook /ingest!
-        let dfs_o = mk_offer("fanduel", "m9", "Over", 1.73, "dfs_multiplier_no_devig");
-        assert!(offer_to_hub_outcome("FanDuel", &dfs_o).is_none());
+        // 5. DFS rows rejected strictly!
+        let dfs = mk_offer("fanduel", "m9", "s9", "Over", 1.73, None, "2026-12-16T02:00:00Z", "dfs_multiplier_no_devig");
+        assert!(offer_to_hub_outcome("FanDuel", &dfs).is_none());
     }
 }

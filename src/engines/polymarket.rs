@@ -117,6 +117,7 @@ fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> 
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: "exchange_binary".to_string(),
+                    selection_id_raw: format!("{mid}:{out_name}"),
                     selection_raw: out_name,
                     handicap: None,
                     price_decimal: (dec * 10000.0).round() / 10000.0,

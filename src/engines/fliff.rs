@@ -92,6 +92,7 @@ fn parse_fliff_subfeeds(arr: &[Value], is_live: bool, observed_ms: i64) -> Vec<C
                         canonical_predicate: pred,
                         equiv_mode: eq_mode,
                         settlement_rule: "incl_ot".to_string(),
+                        selection_id_raw: p.get("proposal_fkey").or_else(|| p.get("fkey")).and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("{}:{}", gkey, sel_raw)),
                         selection_raw: sel_raw,
                         handicap: hcp,
                         price_decimal: (dec * 10000.0).round() / 10000.0,

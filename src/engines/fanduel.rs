@@ -209,6 +209,7 @@ fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<
                 canonical_predicate: pred,
                 equiv_mode: eq_mode,
                 settlement_rule: rule.clone(),
+                selection_id_raw: r.get("selectionId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
                 selection_raw: sel_raw,
                 handicap: hcp,
                 price_decimal: (dec * 10000.0).round() / 10000.0,

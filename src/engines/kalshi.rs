@@ -141,6 +141,7 @@ fn parse_kalshi_markets(spec: &KalshiSeriesSpec, markets: &[Value], observed_ms:
             canonical_predicate: pred,
             equiv_mode: eq_mode,
             settlement_rule: "50_50_split_or_exchange".to_string(),
+            selection_id_raw: format!("{}:yes", ticker),
             selection_raw: if !subtitle.is_empty() { subtitle } else { ticker },
             handicap: None,
             price_decimal: (dec * 10000.0).round() / 10000.0,

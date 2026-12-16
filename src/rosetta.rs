@@ -65,6 +65,8 @@ pub struct CanonicalOffer {
     pub equiv_mode: String,
     pub settlement_rule: String,
     pub selection_raw: String,
+    #[serde(default)]
+    pub selection_id_raw: String,
     pub handicap: Option<f64>,
     pub price_decimal: f64,
     pub price_american: Option<i32>,

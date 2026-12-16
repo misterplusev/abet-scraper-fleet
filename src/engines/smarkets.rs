@@ -334,6 +334,7 @@ pub async fn scrape_smarkets(client: &Client) -> BookCycleResult {
             canonical_predicate: pred,
             equiv_mode: eq_mode,
             settlement_rule: "exchange_binary".to_string(),
+            selection_id_raw: cid.to_string(),
             selection_raw: sel_raw,
             handicap: hcp,
             price_decimal: (dec * 10000.0).round() / 10000.0,
