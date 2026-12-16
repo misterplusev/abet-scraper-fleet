@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, decimal_to_american, norm_sport, norm_text, parse_discrete_predicate,
-    split_matchup, CanonicalOffer,
+    canonical_event_key, decimal_to_american, json_id_str, norm_sport, norm_text,
+    parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 const UNDERDOG_V1_URL: &str = "https://api.underdogfantasy.com/v1/over_under_lines";
@@ -203,7 +203,7 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
                 canonical_predicate: pred,
                 equiv_mode: eq_mode,
                 settlement_rule: "dfs_multiplier_no_devig".to_string(),
-                selection_id_raw: opt.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_else(|| format!("{line_id}:{dir}")),
+                selection_id_raw: json_id_str(opt.get("id")),
                 selection_raw: sel_raw,
                 handicap: Some(hcp),
                 price_decimal: (dec * 10000.0).round() / 10000.0,

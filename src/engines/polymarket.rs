@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 const POLY_BASE: &str = "https://gamma-api.polymarket.com";
@@ -24,11 +24,63 @@ fn parse_json_str_array(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> {
+fn parse_json_id_array(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(arr)) => arr.iter().map(|x| json_id_str(Some(x))).collect(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s)
+            .map(|arr| arr.iter().map(|x| json_id_str(Some(x))).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_poly_prop_player_and_line(question: &str) -> (Option<String>, Option<f64>) {
+    let q = question.trim().trim_end_matches('?').trim();
+    let mut line: Option<f64> = None;
+    for tok in q.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        if !clean.is_empty() {
+            if let Ok(v) = clean.parse::<f64>() {
+                if v > 0.0 && v < 1000.0 {
+                    line = Some(v);
+                    break;
+                }
+            }
+        }
+    }
+    let low = q.to_ascii_lowercase();
+    if let Some(rest_idx) = low.strip_prefix("will ").map(|_| 5usize) {
+        let rest = &q[rest_idx..];
+        let rest_low = rest.to_ascii_lowercase();
+        for verb in [
+            " have ", " score ", " record ", " get ", " make ", " hit ", " throw ",
+            " rush ", " catch ", " pass ", " finish ", " tally ", " notch ", " grab ",
+        ] {
+            if let Some(pos) = rest_low.find(verb) {
+                let candidate = rest[..pos].trim();
+                if !candidate.is_empty() && candidate.len() <= 60 {
+                    return (Some(candidate.to_string()), line);
+                }
+            }
+        }
+    }
+    if let Some((left, _)) = q.split_once(':') {
+        let candidate = left.trim();
+        if !candidate.is_empty() && candidate.len() <= 60 {
+            return (Some(candidate.to_string()), line);
+        }
+    }
+    (None, line)
+}
+
+pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> {
     let mut offers = Vec::new();
 
     for ev in events {
-        let ev_id = ev.get("id").map(|v| v.to_string()).unwrap_or_default();
+        let ev_id = json_id_str(ev.get("id"));
+        if ev_id.is_empty() {
+            continue;
+        }
         let ev_title = ev.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let start_iso = ev
             .get("startDate")
@@ -63,11 +115,19 @@ fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> 
             if m.get("closed").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
-            let mid = m.get("id").map(|v| v.to_string()).unwrap_or_default();
+            let mid = json_id_str(m.get("id"));
+            if mid.is_empty() {
+                continue;
+            }
             let q = m.get("question").and_then(|v| v.as_str()).unwrap_or(&ev_title).to_string();
             let outcomes = parse_json_str_array(m.get("outcomes"));
             let prices = parse_json_str_array(m.get("outcomePrices"));
+            let clob_tokens = parse_json_id_array(m.get("clobTokenIds"));
             if outcomes.len() != prices.len() || outcomes.is_empty() {
+                continue;
+            }
+            // Bind unambiguously to native CLOB tokens when present; never synthesize from outcome label
+            if clob_tokens.len() != outcomes.len() || clob_tokens.iter().any(|t| t.trim().is_empty()) {
                 continue;
             }
             let liq = m
@@ -78,8 +138,17 @@ fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> 
 
             let (fam, period) = classify_market_family("POLYMARKET", &q);
             let stat_name = fam.strip_prefix("prop_").unwrap_or(&fam);
+            let (prop_player, prop_line) = if fam.starts_with("prop_") {
+                extract_poly_prop_player_and_line(&q)
+            } else {
+                (None, None)
+            };
+            // Never manufacture a player name from "Yes"/"No" outcome labels when evidence is missing
+            if fam.starts_with("prop_") && prop_player.is_none() {
+                continue;
+            }
 
-            for (out_name, p_str) in outcomes.into_iter().zip(prices.into_iter()) {
+            for ((out_name, p_str), token_id) in outcomes.into_iter().zip(prices.into_iter()).zip(clob_tokens.into_iter()) {
                 let Ok(prob) = p_str.parse::<f64>() else { continue };
                 if prob <= 0.005 || prob >= 0.995 {
                     continue;
@@ -89,13 +158,15 @@ fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> 
                     continue;
                 }
 
-                let subject = if matches!(fam.as_str(), "moneyline" | "moneyline_3way") {
+                let subject = if let Some(ref pl) = prop_player {
+                    pl.clone()
+                } else if matches!(fam.as_str(), "moneyline" | "moneyline_3way") {
                     norm_team(&out_name)
                 } else {
                     let n = norm_text(&out_name);
                     if n.is_empty() { "game".to_string() } else { n }
                 };
-                let (pred, eq_mode) = parse_discrete_predicate(stat_name, &out_name, None);
+                let (pred, eq_mode) = parse_discrete_predicate(stat_name, &out_name, prop_line);
 
                 offers.push(CanonicalOffer {
                     book: "polymarket".to_string(),
@@ -117,9 +188,9 @@ fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> 
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: "exchange_binary".to_string(),
-                    selection_id_raw: format!("{mid}:{out_name}"),
+                    selection_id_raw: token_id.trim().to_string(),
                     selection_raw: out_name,
-                    handicap: None,
+                    handicap: prop_line,
                     price_decimal: (dec * 10000.0).round() / 10000.0,
                     price_american: decimal_to_american(dec),
                     limit_usd: liq,
@@ -208,5 +279,36 @@ pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
             masked_geo_blocked: false,
         },
         offers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_polymarket_clob_tokens_and_player_prop_extraction() {
+        let evs = vec![serde_json::json!({
+            "id": 1005,
+            "title": "POR @ DEN",
+            "tags": [{"label": "NBA"}],
+            "startDate": "2026-12-16T20:00:00Z",
+            "markets": [{
+                "id": 2005,
+                "question": "Will Player A have 25 points scored?",
+                "outcomes": ["Yes", "No"],
+                "outcomePrices": ["0.51", "0.49"],
+                "clobTokenIds": ["889900", "889901"]
+            }]
+        })];
+        let offs = parse_poly_events(&evs, 1797380000000);
+        assert_eq!(offs.len(), 2);
+        assert_eq!(offs[0].event_id_raw, "1005");
+        assert_eq!(offs[0].market_id_raw, "2005");
+        assert_eq!(offs[0].selection_id_raw, "889900");
+        assert_eq!(offs[1].selection_id_raw, "889901");
+        assert_eq!(offs[0].subject, "Player A");
+        assert_eq!(offs[0].handicap, Some(25.0));
+        assert!(offs[0].canonical_market_family.starts_with("prop_"));
     }
 }

@@ -106,6 +106,25 @@ impl CanonicalOffer {
     }
 }
 
+pub fn json_id_str(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("null")
+                || t.eq_ignore_ascii_case("none")
+                || t.eq_ignore_ascii_case("undefined")
+            {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        }
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn norm_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last_space = true;

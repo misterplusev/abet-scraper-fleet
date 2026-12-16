@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 const BOVADA_LEAGUES: &[(&str, &str, &str)] = &[
@@ -89,7 +89,7 @@ fn parse_bovada_payload(
         };
 
         for ev in events {
-            let ev_id = ev.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+            let ev_id = json_id_str(ev.get("id"));
             let ev_desc = ev.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let is_live = ev.get("live").and_then(|v| v.as_bool()).unwrap_or(false);
             let start_iso = ev
@@ -130,7 +130,7 @@ fn parse_bovada_payload(
                     if status.eq_ignore_ascii_case("S") || status.eq_ignore_ascii_case("C") {
                         continue;
                     }
-                    let mid = mkt.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+                    let mid = json_id_str(mkt.get("id"));
                     let raw_mname = mkt.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let raw_mkey = mkt.get("descriptionKey").and_then(|v| v.as_str()).unwrap_or(dg_name).to_string();
                     let combined_name = if raw_mname.is_empty() { raw_mkey.clone() } else { raw_mname.clone() };
@@ -219,7 +219,7 @@ fn parse_bovada_payload(
                             canonical_predicate: pred,
                             equiv_mode: eq_mode,
                             settlement_rule: rule.clone(),
-                            selection_id_raw: out.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                            selection_id_raw: json_id_str(out.get("id")),
                             selection_raw: sel_raw,
                             handicap: hcp,
                             price_decimal: (dec * 10000.0).round() / 10000.0,

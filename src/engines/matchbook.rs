@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 const MB_BASE: &str = "https://api.matchbook.com/edge/rest";
@@ -128,7 +128,7 @@ fn parse_events(events: &[Value], sport_name: &str, observed_ms: i64) -> Vec<Can
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: rule.clone(),
-                    selection_id_raw: r.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                    selection_id_raw: json_id_str(r.get("id")),
                     selection_raw: sel_raw,
                     handicap: hcp,
                     price_decimal: (best_dec * 10000.0).round() / 10000.0,

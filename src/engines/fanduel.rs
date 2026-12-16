@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 const FD_BASE: &str = "https://sbapi.nj.sportsbook.fanduel.com/api";
@@ -58,7 +58,7 @@ fn tab_slug(title: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
+pub fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
     let events = att.get("events").and_then(|v| v.as_object());
     let comps = att.get("competitions").and_then(|v| v.as_object());
     let Some(markets) = att.get("markets").and_then(|v| v.as_object()) else {
@@ -73,25 +73,13 @@ fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<
             continue;
         }
 
-        let ev_id = m
-            .get("eventId")
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
+        let ev_id = json_id_str(m.get("eventId"));
 
         let ev = events.and_then(|e| e.get(&ev_id));
-        let comp_id = ev
-            .and_then(|e| e.get("competitionId"))
-            .or_else(|| m.get("competitionId"))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
+        let comp_id = json_id_str(
+            ev.and_then(|e| e.get("competitionId"))
+                .or_else(|| m.get("competitionId")),
+        );
 
         let league = comps
             .and_then(|c| c.get(&comp_id))
@@ -209,7 +197,7 @@ fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<
                 canonical_predicate: pred,
                 equiv_mode: eq_mode,
                 settlement_rule: rule.clone(),
-                selection_id_raw: r.get("selectionId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                selection_id_raw: json_id_str(r.get("selectionId")),
                 selection_raw: sel_raw,
                 handicap: hcp,
                 price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -431,5 +419,61 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
             masked_geo_blocked: false,
         },
         offers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub_push::HubVenuePublisher;
+
+    #[test]
+    fn test_fanduel_null_and_duplicate_ids_never_trigger_false_withdrawal() {
+        let mk_att = |sel2: Value| {
+            serde_json::json!({
+                "events": { "1000": { "name": "POR @ DEN", "openDate": "2026-12-16T20:00:00Z", "competitionId": 10 } },
+                "competitions": { "10": { "name": "NBA" } },
+                "markets": {
+                    "704.123": {
+                        "eventId": 1000,
+                        "marketName": "Total Points",
+                        "marketType": "TOTAL",
+                        "runners": [
+                            {
+                                "runnerName": "Over",
+                                "handicap": 213.5,
+                                "selectionId": 800,
+                                "winRunnerOdds": { "trueOdds": { "decimalOdds": { "decimalOdds": 1.91 } } }
+                            },
+                            {
+                                "runnerName": "Under",
+                                "handicap": 213.5,
+                                "selectionId": sel2,
+                                "winRunnerOdds": { "trueOdds": { "decimalOdds": { "decimalOdds": 1.91 } } }
+                            }
+                        ]
+                    }
+                }
+            })
+        };
+
+        let mut pub_fd = HubVenuePublisher::default();
+        let baseline = parse_attachments(&mk_att(serde_json::json!(801)), "basketball", 1797385781129);
+        assert_eq!(baseline.len(), 2);
+        assert_eq!(baseline[0].selection_id_raw, "800");
+        assert_eq!(baseline[1].selection_id_raw, "801");
+        let b1 = pub_fd.prepare_batch("fanduel", &baseline, true).unwrap();
+        assert_eq!(b1.envelope.upserts.len(), 2);
+        pub_fd.commit_ack(b1);
+
+        // JSON null selectionId -> empty string (NOT "null") -> sweep incomplete -> 0 false withdrawals!
+        let null_sweep = parse_attachments(&mk_att(Value::Null), "basketball", 1797385782000);
+        assert_eq!(null_sweep[1].selection_id_raw, "");
+        assert!(pub_fd.prepare_batch("fanduel", &null_sweep, true).is_none());
+
+        // Duplicate selectionId (800, 800) -> colliding sibling -> sweep incomplete -> 0 false withdrawals!
+        let dup_sweep = parse_attachments(&mk_att(serde_json::json!(800)), "basketball", 1797385783000);
+        assert_eq!(dup_sweep[1].selection_id_raw, "800");
+        assert!(pub_fd.prepare_batch("fanduel", &dup_sweep, true).is_none());
     }
 }

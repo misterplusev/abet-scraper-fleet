@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 #[derive(Debug, Clone)]
@@ -83,7 +83,7 @@ fn parse_cms_page(book: &str, val: &Value, default_sport: &str, observed_ms: i64
         if status != "A" {
             continue;
         }
-        let ev_id = ev.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+        let ev_id = json_id_str(ev.get("id"));
         let ev_name = ev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let start_iso = ev.get("startTime").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let is_live = ev.get("eventIsLive").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -109,7 +109,7 @@ fn parse_cms_page(book: &str, val: &Value, default_sport: &str, observed_ms: i64
             if mkt.get("marketStatusCode").and_then(|v| v.as_str()).unwrap_or("A") != "A" {
                 continue;
             }
-            let mid = mkt.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+            let mid = json_id_str(mkt.get("id"));
             let mname = mkt.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let tmpl = mkt.get("templateMarketName").and_then(|v| v.as_str()).unwrap_or(&mname).to_string();
             let (fam, period) = classify_market_family(&tmpl, &mname);
@@ -172,7 +172,7 @@ fn parse_cms_page(book: &str, val: &Value, default_sport: &str, observed_ms: i64
                     canonical_predicate: pred,
                     equiv_mode: eq_mode,
                     settlement_rule: rule.clone(),
-                    selection_id_raw: out.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                    selection_id_raw: json_id_str(out.get("id")),
                     selection_raw: sel_raw,
                     handicap: None,
                     price_decimal: (dec * 10000.0).round() / 10000.0,

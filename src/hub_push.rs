@@ -12,7 +12,8 @@
 //!     erroneous withdrawals can fire.
 //!   - Exact unsigned integer `limit: Option<u32>` (`types/mod.rs:68`) — never sends floating `500.0`/`500.5`.
 //!   - Strict durable WAL ACK verification: requires `HTTP 200` AND `X-Abet-Receipt-Storage == "local-wal"`
-//!     AND non-empty receipt confirmation (`X-Abet-Receipt-Id` or `OK:` body) before advancing committed state.
+//!     AND non-empty receipt confirmation (`X-Abet-Receipt` / non-conflicting `X-Abet-Receipt-Id`,
+//!     rejecting bare `OK:` body) before advancing committed state.
 //!   - Auto-selects `Content-Encoding: gzip` ONLY when `HUB_PUSH_GZIP=1` AND the venue is in the
 //!     gateway's 16-book `FLEET_GZIP_BOOKS` allowlist; other venues send plain `application/json`.
 //!   - Strict DFS isolation: never emits `dfs_multiplier_no_devig` / `dfs_pickem_*` to 2-way `/ingest`.
@@ -280,6 +281,47 @@ pub fn is_dfs_offer(o: &CanonicalOffer) -> bool {
     o.settlement_rule == "dfs_multiplier_no_devig" || o.canonical_market_family.starts_with("dfs_pickem_")
 }
 
+fn valid_native_id(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && !t.eq_ignore_ascii_case("null")
+        && !t.eq_ignore_ascii_case("none")
+        && !t.eq_ignore_ascii_case("undefined")
+}
+
+/// Validates exact durable WAL ACK from `push_ingest.py` (`X-Abet-Receipt` + `X-Abet-Receipt-Storage: local-wal`).
+/// Rejects bare `OK:` with empty confirmation, missing `local-wal`, or conflicting receipt headers!
+pub fn validate_durable_wal_ack(
+    status: u16,
+    storage_hdr: &str,
+    receipt_hdr: &str,
+    receipt_id_hdr: &str,
+    body_txt: &str,
+) -> Result<String, String> {
+    if status != 200 {
+        return Err(format!("unacked HTTP {status} storage={storage_hdr:?}: {body_txt}"));
+    }
+    if storage_hdr != "local-wal" {
+        return Err(format!("missing local-wal receipt storage header (got {storage_hdr:?})"));
+    }
+    let r1 = receipt_hdr.trim();
+    let r2 = receipt_id_hdr.trim();
+    if !r1.is_empty() && !r2.is_empty() && r1 != r2 {
+        return Err(format!("conflicting receipt headers: {r1:?} vs {r2:?}"));
+    }
+    let receipt = if !r1.is_empty() { r1 } else { r2 };
+    if receipt.is_empty() {
+        return Err(format!("missing non-empty X-Abet-Receipt header (body={body_txt:?})"));
+    }
+    let b = body_txt.trim();
+    if let Some(after_ok) = b.strip_prefix("OK:") {
+        if after_ok.trim().is_empty() {
+            return Err("rejected bare empty OK: confirmation body".to_string());
+        }
+    }
+    Ok(format!("ACK({status} {storage_hdr} receipt={receipt} {b})"))
+}
+
 pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOutcome> {
     // Strict DFS isolation: NEVER admit dfs_multiplier_no_devig rows into 2-way sportsbook /ingest
     if is_dfs_offer(o) {
@@ -288,15 +330,34 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
     if !o.price_decimal.is_finite() || o.price_decimal <= 1.0001 {
         return None;
     }
-    // Require ALL THREE native upstream identities (never fabricate missing event/market/selection IDs!)
-    if o.event_id_raw.trim().is_empty() || o.market_id_raw.trim().is_empty() || o.selection_id_raw.trim().is_empty() {
+    // Require ALL THREE non-null native upstream identities (never accept "null" or empty!)
+    if !valid_native_id(&o.event_id_raw) || !valid_native_id(&o.market_id_raw) || !valid_native_id(&o.selection_id_raw) {
         return None;
     }
 
+    let league = if o.league.is_empty() { o.sport.to_uppercase() } else { o.league.clone() };
     let is_poly_intl = bookmaker == "Polymarket_Intl";
     let (mkt, mkt_norm, scope, cat) = if is_poly_intl {
-        if !o.canonical_market_family.starts_with("prop_") {
-            // Receiver Rosetta only admits independently scoped player contracts for Polymarket_Intl
+        let is_ascii_digits_90 = |s: &str| !s.is_empty() && s.len() <= 90 && s.bytes().all(|b| b.is_ascii_digit());
+        let sub_low = o.subject.trim().to_ascii_lowercase();
+        let valid_player = !sub_low.is_empty()
+            && !matches!(sub_low.as_str(), "yes" | "no" | "over" | "under" | "game");
+        let valid_matchup = !o.away_team.trim().is_empty()
+            && !o.home_team.trim().is_empty()
+            && o.away_team != o.home_team;
+        let valid_ts = DateTime::parse_from_rfc3339(&o.start_time_utc).is_ok();
+        let valid_amer = o.price_american.is_some_and(|a| a.unsigned_abs() >= 100);
+        if !o.canonical_market_family.starts_with("prop_")
+            || !matches!(league.as_str(), "NBA" | "NFL")
+            || !is_ascii_digits_90(&o.event_id_raw)
+            || !is_ascii_digits_90(&o.market_id_raw)
+            || !is_ascii_digits_90(&o.selection_id_raw)
+            || !valid_player
+            || !valid_matchup
+            || !valid_ts
+            || !valid_amer
+        {
+            // Keep missing-evidence Polymarket contracts strictly off the receiver board (zero quarantine)
             return None;
         }
         ("PLAYER_PROP", "gamma_player", "PLAYER", "PLAYER_PROP")
@@ -304,7 +365,6 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
         hub_market_tags(&o.canonical_market_family)
     };
 
-    let league = if o.league.is_empty() { o.sport.to_uppercase() } else { o.league.clone() };
     let et_date = utc_iso_to_et_date(&o.start_time_utc);
     let participants = if !o.away_team.is_empty() && !o.home_team.is_empty() {
         format!("{} @ {}", o.away_team, o.home_team)
@@ -413,6 +473,9 @@ impl HubVenuePublisher {
                 ho.book_selection_id.clone(),
             ];
             if !seen_ids.insert(id.clone()) {
+                // Colliding / duplicate native ID inside a single sweep invalidates sweep completeness
+                // so ZERO erroneous withdrawals can ever fire (CODEX-28 Blocker #2)!
+                invalid_non_dfs += 1;
                 continue;
             }
             let sig = (ho.decimal_odds, ho.limit);
@@ -561,21 +624,27 @@ pub async fn send_hub_batch_with_ack(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                let receipt_id = resp
+                let receipt_hdr = resp
+                    .headers()
+                    .get("X-Abet-Receipt")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let receipt_id_hdr = resp
                     .headers()
                     .get("X-Abet-Receipt-Id")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
                 let body_txt = resp.text().await.unwrap_or_default();
-                // Strict durable WAL ACK (CODEX-27 Blocker #3): MUST have status 200 AND local-wal AND receipt!
-                let has_receipt = !receipt_id.is_empty() || body_txt.starts_with("OK:");
-                if status == 200 && wal_hdr == "local-wal" && has_receipt {
-                    return Ok(format!("ACK({status} {wal_hdr} id={receipt_id} {body_txt})"));
-                }
-                last_err = format!("unacked HTTP {status} storage={wal_hdr:?}: {body_txt}");
-                if status == 400 || status == 401 || status == 403 || status == 422 {
-                    return Err(last_err);
+                match validate_durable_wal_ack(status, &wal_hdr, &receipt_hdr, &receipt_id_hdr, &body_txt) {
+                    Ok(ack) => return Ok(ack),
+                    Err(e) => {
+                        last_err = e;
+                        if status == 400 || status == 401 || status == 403 || status == 422 {
+                            return Err(last_err);
+                        }
+                    }
                 }
             }
             Err(e) => last_err = e.to_string(),
@@ -661,5 +730,46 @@ mod tests {
         // 5. DFS rows rejected strictly!
         let dfs = mk_offer("fanduel", "m9", "s9", "Over", 1.73, None, "2026-12-16T02:00:00Z", "dfs_multiplier_no_devig");
         assert!(offer_to_hub_outcome("FanDuel", &dfs).is_none());
+
+        // 6. CODEX-28: Duplicate or literal "null" selection IDs MUST NOT trigger false withdrawals!
+        let mut pub_fd = HubVenuePublisher::default();
+        let fd_over = mk_offer("fanduel", "704.123", "800", "Over", 1.91, None, "2026-12-16T20:00:00Z", "incl_ot");
+        let fd_under = mk_offer("fanduel", "704.123", "801", "Under", 1.91, None, "2026-12-16T20:00:00Z", "incl_ot");
+        let init = pub_fd.prepare_batch("fanduel", &[fd_over.clone(), fd_under.clone()], true).unwrap();
+        pub_fd.commit_ack(init);
+        // Literal "null" ID -> rejected, sweep downgraded to incomplete -> ZERO withdrawals of 801!
+        let fd_null = mk_offer("fanduel", "704.123", "null", "Under", 1.91, None, "2026-12-16T20:00:00Z", "incl_ot");
+        assert!(pub_fd.prepare_batch("fanduel", &[fd_over.clone(), fd_null], true).is_none());
+        // Duplicate ID (800 twice, 801 missing) -> colliding sibling invalidates completeness -> ZERO withdrawals of 801!
+        assert!(pub_fd.prepare_batch("fanduel", &[fd_over.clone(), fd_over.clone()], true).is_none());
+
+        // 7. CODEX-28: Exact X-Abet-Receipt header + reject bare "OK:" + reject conflicting headers!
+        assert!(validate_durable_wal_ack(200, "local-wal", "rcpt-123", "", "OK:2 explicit identities").is_ok());
+        assert!(validate_durable_wal_ack(200, "local-wal", "", "rcpt-123", "OK:2 explicit identities").is_ok());
+        assert!(validate_durable_wal_ack(200, "local-wal", "rcpt-123", "", "OK:").is_err());
+        assert!(validate_durable_wal_ack(200, "local-wal", "", "", "OK:2 explicit identities").is_err());
+        assert!(validate_durable_wal_ack(200, "local-wal", "rcpt-1", "rcpt-2", "OK:2 explicit identities").is_err());
+        assert!(validate_durable_wal_ack(200, "", "rcpt-123", "", "OK:2 explicit identities").is_err());
+
+        // 8. CODEX-28: Polymarket_Intl gamma_player Rosetta contract (positive + missing-evidence negative)
+        let mut poly_ok = mk_offer("polymarket", "2005", "889900", "Yes", 1.9608, None, "2026-12-16T20:00:00Z", "exchange_binary");
+        poly_ok.event_id_raw = "1005".to_string();
+        poly_ok.canonical_market_family = "prop_points".to_string();
+        poly_ok.subject = "Player A".to_string();
+        poly_ok.handicap = Some(25.0);
+        let mapped = offer_to_hub_outcome("Polymarket_Intl", &poly_ok).expect("valid gamma_player must pass");
+        assert_eq!(mapped.market_normalized, "gamma_player");
+        assert_eq!(mapped.book_selection_id, "889900");
+        assert_eq!(mapped.player_name.as_deref(), Some("Player A"));
+        assert_eq!(mapped.stat_type.as_deref(), Some("points"));
+        assert_eq!(mapped.raw_criterion.as_deref(), Some("points"));
+
+        // Non-numeric synthetic selection ID or outcome-label player MUST be rejected before receiver!
+        let mut poly_bad_id = poly_ok.clone();
+        poly_bad_id.selection_id_raw = "2005:Yes".to_string();
+        assert!(offer_to_hub_outcome("Polymarket_Intl", &poly_bad_id).is_none());
+        let mut poly_bad_player = poly_ok;
+        poly_bad_player.subject = "yes".to_string();
+        assert!(offer_to_hub_outcome("Polymarket_Intl", &poly_bad_player).is_none());
     }
 }

@@ -24,6 +24,73 @@ use serde::Serialize;
 
 use crate::rosetta::CanonicalOffer;
 
+/// Explicit separation between verified upstream native selection IDs and documented local composite keys
+/// (`CODEX-28` `ENGINES.md` audit requirement across all 18 Rust scraper engines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SelectionIdentityMode {
+    /// Reads an unambiguous upstream selection/runner/token identifier (strictly rejecting JSON null/non-IDs).
+    VerifiedNativeUpstream,
+    /// Upstream public feed omits per-outcome selection IDs; key is deterministically composed locally.
+    DocumentedLocalComposite,
+    /// Isolated DFS pick'em venue (never admitted to 2-way sportsbook `/ingest`).
+    DfsIsolatedNative,
+}
+
+pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] = &[
+    ("altenar", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("betonline", SelectionIdentityMode::DocumentedLocalComposite),
+    ("betopenly", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("betr_au", SelectionIdentityMode::DocumentedLocalComposite),
+    ("bovada", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("fanduel", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("fliff", SelectionIdentityMode::DocumentedLocalComposite),
+    ("kalshi", SelectionIdentityMode::DocumentedLocalComposite),
+    ("kambi", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("matchbook", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("novig", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("openbet_cms", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("openbet_gateway", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("polymarket", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("prizepicks", SelectionIdentityMode::DfsIsolatedNative),
+    ("prophetx", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("smarkets", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("underdog", SelectionIdentityMode::DfsIsolatedNative),
+];
+
+#[allow(dead_code)]
+pub fn engine_selection_identity_mode(engine: &str) -> Option<SelectionIdentityMode> {
+    ENGINE_SELECTION_IDENTITY_REGISTRY
+        .iter()
+        .find(|(name, _)| *name == engine)
+        .map(|(_, mode)| *mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_selection_identity_registry_covers_all_18_engines() {
+        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 18);
+        assert_eq!(
+            engine_selection_identity_mode("polymarket"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("fanduel"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("kalshi"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("underdog"),
+            Some(SelectionIdentityMode::DfsIsolatedNative)
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BookTelemetry {
     pub book: String,
