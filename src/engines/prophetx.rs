@@ -39,12 +39,8 @@ fn strip_trailing_odds(name: &str) -> String {
     name.to_string()
 }
 
-fn parse_px_event_markets(ev: &Value, mkts_val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
-    let ev_id = ev
-        .get("event_id")
-        .or_else(|| ev.get("id"))
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+pub fn parse_px_event_markets(ev: &Value, mkts_val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
+    let ev_id = json_id_str(ev.get("event_id").or_else(|| ev.get("id")));
     let ev_name = ev
         .get("name")
         .or_else(|| ev.get("displayName"))
@@ -77,7 +73,7 @@ fn parse_px_event_markets(ev: &Value, mkts_val: &Value, observed_ms: i64) -> Vec
         if !m.get("status").and_then(|v| v.as_str()).unwrap_or("active").eq_ignore_ascii_case("active") {
             continue;
         }
-        let mid = m.get("id").map(|v| v.to_string()).unwrap_or_default();
+        let mid = json_id_str(m.get("id"));
         let raw_mtype = m.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let raw_mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let (fam, period) = classify_market_family(&raw_mtype, &raw_mname);
@@ -132,7 +128,11 @@ fn parse_px_event_markets(ev: &Value, mkts_val: &Value, observed_ms: i64) -> Vec
                 home_team: home.clone(),
                 start_time_utc: start_iso.clone(),
                 is_live,
-                market_id_raw: format!("{ev_id}:{mid}"),
+                market_id_raw: if !ev_id.is_empty() && !mid.is_empty() {
+                    format!("{ev_id}:{mid}")
+                } else {
+                    String::new()
+                },
                 raw_market_type: raw_mtype.clone(),
                 raw_market_name: raw_mname.clone(),
                 canonical_event_key: ev_key.clone(),
@@ -185,7 +185,7 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
     let mut seen_eids: HashSet<String> = HashSet::new();
     let mut targets: Vec<Value> = Vec::new();
     for ev in events_list {
-        let eid = ev.get("event_id").or_else(|| ev.get("id")).map(|v| v.to_string()).unwrap_or_default();
+        let eid = json_id_str(ev.get("event_id").or_else(|| ev.get("id")));
         if !eid.is_empty() && seen_eids.insert(eid) {
             targets.push(ev);
         }
@@ -199,7 +199,7 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
         .map(|ev| {
             let client = client.clone();
             async move {
-                let eid = ev.get("event_id").or_else(|| ev.get("id")).map(|v| v.to_string()).unwrap_or_default();
+                let eid = json_id_str(ev.get("event_id").or_else(|| ev.get("id")));
                 let url = format!("{PX_BASE}/v2/events/{eid}/markets");
                 let resp = client.get(&url).send().await?;
                 let bs = resp.bytes().await?;
@@ -257,5 +257,60 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
             masked_geo_blocked: false,
         },
         offers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub_push::HubVenuePublisher;
+
+    #[test]
+    fn test_prophetx_malformed_market_ids_never_trigger_false_withdrawal() {
+        let ev = serde_json::json!({
+            "event_id": 1000,
+            "name": "POR @ DEN",
+            "scheduled": "2026-12-16T20:00:00Z",
+            "sport": { "name": "basketball" },
+            "tournament": { "name": "NBA" }
+        });
+        let mk_mkts = |id2: Value| {
+            serde_json::json!({
+                "data": {
+                    "markets": [
+                        {
+                            "id": 2000,
+                            "type": "TOTAL",
+                            "name": "Total Points",
+                            "selections": [[{ "line_id": 800, "name": "Over", "line": 213.5, "odds": -110 }]]
+                        },
+                        {
+                            "id": id2,
+                            "type": "TOTAL",
+                            "name": "Total Points",
+                            "selections": [[{ "line_id": 801, "name": "Under", "line": 213.5, "odds": -110 }]]
+                        }
+                    ]
+                }
+            })
+        };
+        let mut pub_px = HubVenuePublisher::default();
+        let base = parse_px_event_markets(&ev, &mk_mkts(serde_json::json!(2001)), 1797385781000);
+        assert_eq!(base.len(), 2);
+        assert_eq!(base[1].market_id_raw, "1000:2001");
+        let b1 = pub_px.prepare_batch("prophetx", &base, true).unwrap();
+        pub_px.commit_ack(b1);
+
+        // Equivalent JSON string "2001" -> identical "1000:2001" -> no-op (0 upserts, 0 withdrawals)!
+        let str_same = parse_px_event_markets(&ev, &mk_mkts(serde_json::json!("2001")), 1797385782000);
+        assert_eq!(str_same[1].market_id_raw, "1000:2001");
+        assert!(pub_px.prepare_batch("prophetx", &str_same, true).is_none());
+
+        // Malformed null / bool / object market IDs -> empty market_id_raw -> 0 upserts, 0 false withdrawals!
+        for bad in [Value::Null, serde_json::json!(true), serde_json::json!({})] {
+            let sweep = parse_px_event_markets(&ev, &mk_mkts(bad), 1797385783000);
+            assert_eq!(sweep[1].market_id_raw, "");
+            assert!(pub_px.prepare_batch("prophetx", &sweep, true).is_none());
+        }
     }
 }

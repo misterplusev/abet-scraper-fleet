@@ -70,8 +70,8 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
         let mut m = HashMap::new();
         if let Some(arr) = val.get(field).and_then(|v| v.as_array()) {
             for item in arr {
-                if let Some(id) = item.get("id") {
-                    let k = id.as_str().map(|s| s.to_string()).unwrap_or_else(|| id.to_string());
+                let k = json_id_str(item.get("id"));
+                if !k.is_empty() {
                     m.insert(k, item);
                 }
             }
@@ -92,11 +92,7 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
         let app_id = app_stat.get("appearance_id").and_then(|v| v.as_str()).unwrap_or("");
         let Some(appearance) = appearances.get(app_id) else { continue };
 
-        let match_id = appearance
-            .get("match_id")
-            .or_else(|| app_stat.get("match_id"))
-            .map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default();
+        let match_id = json_id_str(appearance.get("match_id").or_else(|| app_stat.get("match_id")));
 
         let ctx = games.get(&match_id).or_else(|| solo_games.get(&match_id));
         let src_league = ctx
@@ -120,10 +116,7 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
             .unwrap_or("")
             .to_string();
 
-        let player_id = appearance
-            .get("player_id")
-            .map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default();
+        let player_id = json_id_str(appearance.get("player_id"));
         let player_name = players
             .get(&player_id)
             .map(|p| {
@@ -149,11 +142,7 @@ pub fn parse_underdog_v1(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer> {
             .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
         let Some(hcp) = stat_val else { continue };
 
-        let line_id = line
-            .get("stable_id")
-            .or_else(|| line.get("id"))
-            .map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default();
+        let line_id = json_id_str(line.get("stable_id").or_else(|| line.get("id")));
         let ev_key = canonical_event_key(&sp, &away, &home, &start_iso);
         let subject = norm_text(&player_name);
 

@@ -77,7 +77,7 @@ fn is_masked_kambi_403(bytes: &[u8]) -> bool {
     low.contains("403 - not available") || low.contains("<html") || low.contains("access denied")
 }
 
-fn parse_kambi_betoffers_for_event(
+pub fn parse_kambi_betoffers_for_event(
     book: &str,
     ev: &Value,
     bet_offers: &[Value],
@@ -85,7 +85,7 @@ fn parse_kambi_betoffers_for_event(
     observed_ms: i64,
 ) -> Vec<CanonicalOffer> {
     let mut offers = Vec::new();
-    let ev_id = ev.get("id").map(|v| v.to_string()).unwrap_or_default();
+    let ev_id = json_id_str(ev.get("id"));
     let ev_name = ev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let home = ev.get("homeName").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let away = ev.get("awayName").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -97,7 +97,7 @@ fn parse_kambi_betoffers_for_event(
     let ev_key = canonical_event_key(&sp, &away, &home, &start_iso);
 
     for bo in bet_offers {
-        let mid = bo.get("id").map(|v| v.to_string()).unwrap_or_default();
+        let mid = json_id_str(bo.get("id"));
         let raw_mtype = bo
             .pointer("/betOfferType/englishName")
             .or_else(|| bo.pointer("/betOfferType/name"))
@@ -457,5 +457,54 @@ mod tests {
     fn kambi_masked_200_403_body_is_detected() {
         assert!(is_masked_kambi_403(b"<html><body><h1>403 - Not Available</h1></body></html>"));
         assert!(!is_masked_kambi_403(br#"{"events":[],"group":{"groups":[]}}"#));
+    }
+
+    #[test]
+    fn test_kambi_malformed_market_ids_never_trigger_false_withdrawal() {
+        use crate::hub_push::HubVenuePublisher;
+
+        let ev = serde_json::json!({
+            "id": 1000,
+            "name": "POR @ DEN",
+            "awayName": "POR",
+            "homeName": "DEN",
+            "start": "2026-12-16T20:00:00Z",
+            "group": "NBA",
+            "sport": "BASKETBALL"
+        });
+        let mk_bos = |id2: Value| {
+            vec![
+                serde_json::json!({
+                    "id": 2000,
+                    "betOfferType": { "englishName": "Over/Under" },
+                    "criterion": { "englishLabel": "Total Points" },
+                    "outcomes": [{ "id": 800, "englishLabel": "Over", "line": 213500, "odds": 1910, "status": "OPEN" }]
+                }),
+                serde_json::json!({
+                    "id": id2,
+                    "betOfferType": { "englishName": "Over/Under" },
+                    "criterion": { "englishLabel": "Total Points" },
+                    "outcomes": [{ "id": 801, "englishLabel": "Under", "line": 213500, "odds": 1910, "status": "OPEN" }]
+                }),
+            ]
+        };
+        let mut pub_k = HubVenuePublisher::default();
+        let base = parse_kambi_betoffers_for_event("betrivers_pa", &ev, &mk_bos(serde_json::json!(2001)), "basketball", 1797385781000);
+        assert_eq!(base.len(), 2);
+        assert_eq!(base[1].market_id_raw, "2001");
+        let b1 = pub_k.prepare_batch("betrivers_pa", &base, true).unwrap();
+        pub_k.commit_ack(b1);
+
+        // Equivalent JSON string "2001" -> identical "2001" -> no-op!
+        let str_same = parse_kambi_betoffers_for_event("betrivers_pa", &ev, &mk_bos(serde_json::json!("2001")), "basketball", 1797385782000);
+        assert_eq!(str_same[1].market_id_raw, "2001");
+        assert!(pub_k.prepare_batch("betrivers_pa", &str_same, true).is_none());
+
+        // Malformed null / bool / object -> empty market_id_raw -> 0 upserts, 0 false withdrawals!
+        for bad in [Value::Null, serde_json::json!(true), serde_json::json!({})] {
+            let sweep = parse_kambi_betoffers_for_event("betrivers_pa", &ev, &mk_bos(bad), "basketball", 1797385783000);
+            assert_eq!(sweep[1].market_id_raw, "");
+            assert!(pub_k.prepare_batch("betrivers_pa", &sweep, true).is_none());
+        }
     }
 }

@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, decimal_to_american, norm_sport, norm_team, parse_discrete_predicate,
-    CanonicalOffer,
+    canonical_event_key, decimal_to_american, json_id_str, norm_sport, norm_team,
+    parse_discrete_predicate, CanonicalOffer,
 };
 
 const BOL_BASE: &str = "https://abet-betonline-cloudflare-proof.abetco.workers.dev/scrape";
@@ -66,7 +66,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
 
     for entry in games {
         let Some(g) = entry.get("Game") else { continue };
-        let gid = g.get("GameId").map(|v| v.to_string()).unwrap_or_default();
+        let gid = json_id_str(g.get("GameId"));
         let away = g.get("AwayTeam").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let home = g.get("HomeTeam").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if away.is_empty() || home.is_empty() {
@@ -98,7 +98,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: format!("{gid}:ml"),
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:ml") },
                         raw_market_type: "MoneyLine".to_string(),
                         raw_market_name: "Moneyline".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -108,7 +108,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: format!("{gid}:ml:{side_key}"),
+                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:ml:{side_key}") },
                         selection_raw: team.clone(),
                         handicap: None,
                         price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -133,7 +133,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: format!("{gid}:spread"),
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:spread") },
                         raw_market_type: "SpreadLine".to_string(),
                         raw_market_name: "Spread".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -143,7 +143,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: format!("{gid}:spread:{side_key}:{pt:+.1}"),
+                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:spread:{side_key}:{pt:+.1}") },
                         selection_raw: format!("{team} {pt:+}"),
                         handicap: Some(pt),
                         price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -169,7 +169,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: format!("{gid}:total"),
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:total") },
                         raw_market_type: "TotalLine".to_string(),
                         raw_market_name: "Total".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -179,7 +179,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: format!("{gid}:total:{side_lbl}:{:.1}", pt.abs()),
+                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:total:{side_lbl}:{:.1}", pt.abs()) },
                         selection_raw: format!("{side_lbl} {}", pt.abs()),
                         handicap: Some(pt.abs()),
                         price_decimal: (dec * 10000.0).round() / 10000.0,

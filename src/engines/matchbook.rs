@@ -21,7 +21,7 @@ fn parse_events(events: &[Value], sport_name: &str, observed_ms: i64) -> Vec<Can
     let mut offers = Vec::new();
 
     for ev in events {
-        let ev_id = ev.get("id").map(|v| v.to_string()).unwrap_or_default();
+        let ev_id = json_id_str(ev.get("id"));
         let ev_name = ev.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let (away, home) = split_matchup(&ev_name);
         let start_iso = ev.get("start").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -49,7 +49,7 @@ fn parse_events(events: &[Value], sport_name: &str, observed_ms: i64) -> Vec<Can
             if !m.get("status").and_then(|v| v.as_str()).unwrap_or("open").eq_ignore_ascii_case("open") {
                 continue;
             }
-            let mid = m.get("id").map(|v| v.to_string()).unwrap_or_default();
+            let mid = json_id_str(m.get("id"));
             let raw_mtype = m.get("market-type").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let raw_mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let (fam, period) = classify_market_family(&raw_mtype, &raw_mname);

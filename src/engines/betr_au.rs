@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::engines::{BookCycleResult, BookTelemetry};
 use crate::rosetta::{
-    canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
-    norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
+    canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
+    norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
 fn extract_next_data_json(html: &str) -> Option<Value> {
@@ -42,7 +42,7 @@ pub fn parse_betr_next_data(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer
             let league = cat.get("CategoryName").and_then(|v| v.as_str()).unwrap_or(sport_name).to_string();
             let Some(mevs) = cat.get("MasterEvents").and_then(|v| v.as_array()) else { continue };
             for mev in mevs {
-                let ev_id = mev.get("MasterEventId").map(|v| v.to_string()).unwrap_or_default();
+                let ev_id = json_id_str(mev.get("MasterEventId"));
                 let ev_name = mev.get("MasterEventName").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let start_iso = mev
                     .get("MinAdvertisedStartTime")
@@ -59,7 +59,7 @@ pub fn parse_betr_next_data(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer
                     if dec <= 1.0001 {
                         continue;
                     }
-                    let mid = m.get("FixedMarketId").or_else(|| m.get("EventId")).map(|v| v.to_string()).unwrap_or_default();
+                    let mid = json_id_str(m.get("FixedMarketId").or_else(|| m.get("EventId")));
                     let mcode = m.get("MarketTypeCode").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let mdesc = m.get("MarketDesc").and_then(|v| v.as_str()).unwrap_or(&mcode).to_string();
                     let sel_raw = m.get("OutcomeName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -102,7 +102,7 @@ pub fn parse_betr_next_data(val: &Value, observed_ms: i64) -> Vec<CanonicalOffer
                         canonical_predicate: pred,
                         equiv_mode: eq_mode,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: format!("{mid}:{sel_raw}"),
+                        selection_id_raw: if mid.is_empty() || sel_raw.is_empty() { String::new() } else { format!("{mid}:{sel_raw}") },
                         selection_raw: sel_raw,
                         handicap: hcp,
                         price_decimal: (dec * 10000.0).round() / 10000.0,

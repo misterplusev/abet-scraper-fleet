@@ -73,12 +73,19 @@ fn extract_poly_prop_player_and_line(question: &str) -> (Option<String>, Option<
     (None, line)
 }
 
-pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> {
+pub fn parse_poly_events_checked(events: &[Value], observed_ms: i64) -> (Vec<CanonicalOffer>, usize) {
     let mut offers = Vec::new();
+    let mut malformed_in_scope = 0usize;
 
     for ev in events {
         let ev_id = json_id_str(ev.get("id"));
+        let Some(markets) = ev.get("markets").and_then(|v| v.as_array()) else {
+            continue;
+        };
         if ev_id.is_empty() {
+            if markets.iter().any(|m| !m.get("closed").and_then(|v| v.as_bool()).unwrap_or(false)) {
+                malformed_in_scope += 1;
+            }
             continue;
         }
         let ev_title = ev.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -107,16 +114,13 @@ pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOff
         let (away, home) = split_matchup(&ev_title);
         let ev_key = canonical_event_key(&sp, &away, &home, &start_iso);
 
-        let Some(markets) = ev.get("markets").and_then(|v| v.as_array()) else {
-            continue;
-        };
-
         for m in markets {
             if m.get("closed").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
             let mid = json_id_str(m.get("id"));
             if mid.is_empty() {
+                malformed_in_scope += 1;
                 continue;
             }
             let q = m.get("question").and_then(|v| v.as_str()).unwrap_or(&ev_title).to_string();
@@ -124,10 +128,12 @@ pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOff
             let prices = parse_json_str_array(m.get("outcomePrices"));
             let clob_tokens = parse_json_id_array(m.get("clobTokenIds"));
             if outcomes.len() != prices.len() || outcomes.is_empty() {
+                malformed_in_scope += 1;
                 continue;
             }
             // Bind unambiguously to native CLOB tokens when present; never synthesize from outcome label
             if clob_tokens.len() != outcomes.len() || clob_tokens.iter().any(|t| t.trim().is_empty()) {
+                malformed_in_scope += 1;
                 continue;
             }
             let liq = m
@@ -145,6 +151,7 @@ pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOff
             };
             // Never manufacture a player name from "Yes"/"No" outcome labels when evidence is missing
             if fam.starts_with("prop_") && prop_player.is_none() {
+                malformed_in_scope += 1;
                 continue;
             }
 
@@ -199,7 +206,11 @@ pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOff
             }
         }
     }
-    offers
+    (offers, malformed_in_scope)
+}
+
+pub fn parse_poly_events(events: &[Value], observed_ms: i64) -> Vec<CanonicalOffer> {
+    parse_poly_events_checked(events, observed_ms).0
 }
 
 pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
@@ -223,8 +234,8 @@ pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
                 let bs = resp.bytes().await?;
                 let len = bs.len();
                 let evs: Vec<Value> = serde_json::from_slice(&bs)?;
-                let offs = parse_poly_events(&evs, observed_ms);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((offs, len))
+                let (offs, malformed) = parse_poly_events_checked(&evs, observed_ms);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((offs, malformed, len))
             }
         })
         .buffer_unordered(6)
@@ -238,11 +249,12 @@ pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
 
     for r in results {
         match r {
-            Ok((offs, rb)) => {
+            Ok((offs, malformed, rb)) => {
                 http_reqs += 1;
                 raw_bytes += rb;
+                errors += malformed;
                 for o in offs {
-                    all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_raw), o);
+                    all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_id_raw), o);
                 }
             }
             Err(_) => errors += 1,
@@ -310,5 +322,74 @@ mod tests {
         assert_eq!(offs[0].subject, "Player A");
         assert_eq!(offs[0].handicap, Some(25.0));
         assert!(offs[0].canonical_market_family.starts_with("prop_"));
+    }
+
+    #[test]
+    fn test_polymarket_mixed_malformed_sweep_never_withdraws_valid_siblings_while_real_removal_does() {
+        use crate::hub_push::HubVenuePublisher;
+
+        let valid_m1 = serde_json::json!({
+            "id": 2005,
+            "question": "Will Player A have 25 points scored?",
+            "outcomes": ["Yes", "No"],
+            "outcomePrices": ["0.51", "0.49"],
+            "clobTokenIds": ["889900", "889901"]
+        });
+        let valid_m2 = serde_json::json!({
+            "id": 2006,
+            "question": "Will Player B have 10 assists recorded?",
+            "outcomes": ["Yes", "No"],
+            "outcomePrices": ["0.52", "0.48"],
+            "clobTokenIds": ["889902", "889903"]
+        });
+        let wrap = |mkts: Vec<Value>| {
+            vec![serde_json::json!({
+                "id": 1005,
+                "title": "POR @ DEN",
+                "tags": [{"label": "NBA"}],
+                "startDate": "2026-12-16T20:00:00Z",
+                "markets": mkts
+            })]
+        };
+
+        let mut pub_poly = HubVenuePublisher::default();
+        let (base, m0) = parse_poly_events_checked(&wrap(vec![valid_m1.clone(), valid_m2.clone()]), 1797385781000);
+        assert_eq!((base.len(), m0), (4, 0));
+        let b1 = pub_poly.prepare_batch("polymarket", &base, m0 == 0).unwrap();
+        assert_eq!(b1.envelope.upserts.len(), 4);
+        pub_poly.commit_ack(b1);
+
+        // 1. missing_ids on m1 alongside valid m2 -> malformed=1 -> sweep_complete=false -> 0 withdrawals!
+        let missing_ids = serde_json::json!({
+            "id": 2005, "question": "Will Player A have 25 points scored?",
+            "outcomes": ["Yes", "No"], "outcomePrices": ["0.51", "0.49"]
+        });
+        let (offs_a, ma) = parse_poly_events_checked(&wrap(vec![missing_ids, valid_m2.clone()]), 1797385782000);
+        assert_eq!((offs_a.len(), ma), (2, 1));
+        assert!(pub_poly.prepare_batch("polymarket", &offs_a, ma == 0).is_none());
+
+        // 2. null_id on m1 alongside valid m2 -> malformed=1 -> 0 withdrawals!
+        let null_id = serde_json::json!({
+            "id": Value::Null, "question": "Will Player A have 25 points scored?",
+            "outcomes": ["Yes", "No"], "outcomePrices": ["0.51", "0.49"], "clobTokenIds": ["889900", "889901"]
+        });
+        let (offs_b, mb) = parse_poly_events_checked(&wrap(vec![null_id, valid_m2.clone()]), 1797385783000);
+        assert_eq!((offs_b.len(), mb), (2, 1));
+        assert!(pub_poly.prepare_batch("polymarket", &offs_b, mb == 0).is_none());
+
+        // 3. no_player on m1 alongside valid m2 -> malformed=1 -> 0 withdrawals!
+        let no_player = serde_json::json!({
+            "id": 2005, "question": "25 points scored?",
+            "outcomes": ["Yes", "No"], "outcomePrices": ["0.51", "0.49"], "clobTokenIds": ["889900", "889901"]
+        });
+        let (offs_c, mc) = parse_poly_events_checked(&wrap(vec![no_player, valid_m2.clone()]), 1797385784000);
+        assert_eq!((offs_c.len(), mc), (2, 1));
+        assert!(pub_poly.prepare_batch("polymarket", &offs_c, mc == 0).is_none());
+
+        // 4. Genuine removal of m1 (only m2 remains, malformed=0) -> cleanly withdraws 889900 & 889901!
+        let (offs_rm, mrm) = parse_poly_events_checked(&wrap(vec![valid_m2]), 1797385785000);
+        assert_eq!((offs_rm.len(), mrm), (2, 0));
+        let b_rm = pub_poly.prepare_batch("polymarket", &offs_rm, mrm == 0).unwrap();
+        assert_eq!(b_rm.envelope.withdrawals.len(), 2);
     }
 }
