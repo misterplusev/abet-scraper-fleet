@@ -42,7 +42,7 @@ const FD_SPORTS: &[(&str, &str)] = &[
     ("2593174", "table_tennis"),
 ];
 
-fn tab_slug(title: &str) -> String {
+fn tab_route(title: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
     for ch in title.chars() {
@@ -55,19 +55,32 @@ fn tab_slug(title: &str) -> String {
             prev_dash = true;
         }
     }
-    out.trim_matches('-').to_string()
+    let trimmed = out.trim_matches('-').to_string();
+    // FanDuel's "Same Game Parlay™" tab route requires the terminal hyphen (`same-game-parlay-`).
+    if title.ends_with('\u{2122}') && !trimmed.is_empty() {
+        format!("{trimmed}-")
+    } else {
+        trimmed
+    }
 }
 
 pub fn parse_attachments(att: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
     let events = att.get("events").and_then(|v| v.as_object());
     let comps = att.get("competitions").and_then(|v| v.as_object());
-    let Some(markets) = att.get("markets").and_then(|v| v.as_object()) else {
+    let mut combined_markets: Vec<(&String, &Value)> = Vec::new();
+    if let Some(m) = att.get("markets").and_then(|v| v.as_object()) {
+        combined_markets.extend(m.iter());
+    }
+    if let Some(m) = att.get("sportsBookMarkets").and_then(|v| v.as_object()) {
+        combined_markets.extend(m.iter());
+    }
+    if combined_markets.is_empty() {
         return Vec::new();
-    };
+    }
 
-    let mut offers = Vec::with_capacity(markets.len() * 2);
+    let mut offers = Vec::with_capacity(combined_markets.len() * 2);
 
-    for (mid, m) in markets {
+    for (mid, m) in combined_markets {
         let status = m.get("marketStatus").and_then(|v| v.as_str()).unwrap_or("OPEN");
         if !status.eq_ignore_ascii_case("OPEN") && !status.eq_ignore_ascii_case("ACTIVE") {
             continue;
@@ -240,16 +253,23 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
         };
     };
 
-    let fd_sports: Vec<(String, String)> = FD_SPORTS
+    let mut fd_pages: Vec<(String, String)> = FD_SPORTS
         .iter()
-        .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
-        .collect();
-    let sport_results: Vec<_> = stream::iter(fd_sports)
         .map(|(et_id, sp)| {
+            (
+                format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={fd_ak}"),
+                (*sp).to_string(),
+            )
+        })
+        .collect();
+    fd_pages.push((
+        format!("{FD_BASE}/content-managed-page?page=CUSTOM&customPageId=nfl&_ak={fd_ak}"),
+        "football".to_string(),
+    ));
+    let sport_results: Vec<_> = stream::iter(fd_pages)
+        .map(|(url, sp)| {
             let client = client.clone();
-            let ak = fd_ak.clone();
             async move {
-                let url = format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={ak}");
                 let resp = client.get(&url).send().await?;
                 let bytes = resp.bytes().await?;
                 let raw_len = bytes.len();
@@ -323,7 +343,10 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                 let client = client.clone();
                 let ak = fd_ak.clone();
                 async move {
-                    let base_url = format!("{FD_BASE}/event-page?eventId={eid}&_ak={ak}");
+                    let base_qs = format!(
+                        "eventId={eid}&_ak={ak}&useCombinedTouchdownsVirtualMarket=true&useQuickBets=true&useQuickBetsMLB=true"
+                    );
+                    let base_url = format!("{FD_BASE}/event-page?{base_qs}");
                     let resp = client.get(&base_url).send().await?;
                     let b0 = resp.bytes().await?;
                     let mut rb = b0.len();
@@ -336,7 +359,7 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                     if let Some(tabs) = v0.pointer("/layout/tabs").and_then(|v| v.as_object()) {
                         for tobj in tabs.values() {
                             if let Some(title) = tobj.get("title").and_then(|v| v.as_str()) {
-                                let sl = tab_slug(title);
+                                let sl = tab_route(title);
                                 if !sl.is_empty() && seen.insert(sl.clone()) {
                                     slugs.push(sl);
                                 }
@@ -347,11 +370,10 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                     let tab_futs: Vec<_> = stream::iter(slugs)
                         .map(|sl| {
                             let client = client.clone();
-                            let eid = eid.clone();
                             let sp = sp.clone();
-                            let ak_inner = ak.clone();
+                            let bq = base_qs.clone();
                             async move {
-                                let u = format!("{FD_BASE}/event-page?eventId={eid}&tab={sl}&_ak={ak_inner}");
+                                let u = format!("{FD_BASE}/event-page?{bq}&tab={sl}");
                                 let r = client.get(&u).send().await.ok()?;
                                 let bs = r.bytes().await.ok()?;
                                 let len = bs.len();
@@ -360,7 +382,7 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                                 Some((len, tab_offs))
                             }
                         })
-                        .buffer_unordered(8)
+                        .buffer_unordered(10)
                         .collect()
                         .await;
 
@@ -475,5 +497,30 @@ mod tests {
         let dup_sweep = parse_attachments(&mk_att(serde_json::json!(800)), "basketball", 1797385783000);
         assert_eq!(dup_sweep[1].selection_id_raw, "800");
         assert!(pub_fd.prepare_batch("fanduel", &dup_sweep, true).is_none());
+    }
+
+    #[test]
+    fn test_fanduel_tab_route_preserves_sgp_trademark_hyphen_and_merges_sportsbook_markets() {
+        assert_eq!(tab_route("Same Game Parlay\u{2122}"), "same-game-parlay-");
+        assert_eq!(tab_route("Passing Props"), "passing-props");
+        assert_eq!(tab_route("D/ST"), "d-st");
+        let att = serde_json::json!({
+            "events": { "36416008": { "name": "San Francisco 49ers @ Los Angeles Chargers", "openDate": "2026-12-18T01:16:00Z", "competitionId": 12282733 } },
+            "competitions": { "12282733": { "name": "NFL" } },
+            "sportsBookMarkets": {
+                "704.999": {
+                    "eventId": 36416008,
+                    "marketName": "Moneyline",
+                    "marketType": "MONEY_LINE",
+                    "runners": [
+                        { "runnerName": "San Francisco 49ers", "selectionId": 11, "winRunnerOdds": { "trueOdds": { "decimalOdds": { "decimalOdds": 1.15 } }, "americanDisplayOdds": { "americanOdds": -650 } } }
+                    ]
+                }
+            }
+        });
+        let offs = parse_attachments(&att, "football", 1797535000000);
+        assert_eq!(offs.len(), 1);
+        assert_eq!(offs[0].market_id_raw, "704.999");
+        assert_eq!(offs[0].selection_id_raw, "11");
     }
 }
