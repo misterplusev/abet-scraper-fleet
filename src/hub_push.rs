@@ -171,6 +171,40 @@ pub fn canonical_hub_bookmaker(book: &str) -> Option<&'static str> {
         "strendus" => Some("Strendus"),
         "betsul" => Some("Betsul"),
         "estrelabet" => Some("EstrelaBet"),
+        // OC-W12-4 verified Altenar (+22 rows / 21 distinct brands)
+        "playdoit" => Some("Playdoit"),
+        "hondubet2" => Some("Hondubet"),
+        "betinia" | "betiniase" => Some("Betinia"),
+        "wazamba" => Some("Wazamba"),
+        "rabona" => Some("Rabona"),
+        "sokabet" => Some("Sokabet"),
+        "masterbets365" => Some("MasterBets365"),
+        "campeonbet" => Some("CampeonBet"),
+        "magicbet" => Some("MagicBet"),
+        "micasino" => Some("MiCasino"),
+        "mrbit" => Some("MrBit"),
+        "multibet" => Some("MultiBet"),
+        "paston" => Some("Paston"),
+        "wildz" => Some("Wildz"),
+        "swiper" => Some("Swiper"),
+        "topbet" => Some("TopBet"),
+        "tooniebet" => Some("ToonieBet"),
+        "zulabet" => Some("ZulaBet"),
+        "nomini" => Some("Nomini"),
+        "akibawin" => Some("Akibawin"),
+        "betplatino" => Some("BetPlatino"),
+        // OC-W12-4 verified BetConstruct Swarm (+5 prematch brands)
+        "gbets" => Some("GBETS"),
+        "vbet" => Some("VBET"),
+        "highbet_mga" => Some("HighBet"),
+        "highbet_uk" => Some("HighBetUK"),
+        "vbet_fr" => Some("VBETFR"),
+        // OC-W12-4 verified Kambi (+1 skin)
+        "coolbet" => Some("Coolbet"),
+        // OC-W12-4 verified Prediction Market Exchanges (+3)
+        "gemini_predictions" => Some("GeminiPredictions"),
+        "manifold" => Some("Manifold"),
+        "predictit" => Some("PredictIt"),
         _ => None,
     }
 }
@@ -429,20 +463,25 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
     })
 }
 
+/// Confirmation heartbeat cadence so unchanged halftime / timeout live lines never age past the Hub's
+/// 300s `inPlayMs` freshness cutoff while identical back-to-back sweeps remain zero-overhead.
+pub const LIVE_HEARTBEAT_MS: i64 = 90_000;
+pub const PREGAME_HEARTBEAT_MS: i64 = 900_000;
+
 /// Per-venue explicit-identity diffing state machine:
 ///   - Sweep 1 (baseline): emits ALL valid offers as `upserts` (`withdrawals = []`).
-///   - Sweep N: emits changed/new offers as `upserts` + vanished native 3-tuples as `withdrawals`
-///     ONLY when `sweep_complete == true` AND ZERO non-DFS sibling offers failed validation!
+///   - Sweep N: emits changed/new offers + due freshness heartbeats as `upserts` + vanished native 3-tuples
+///     as `withdrawals` ONLY when `sweep_complete == true` AND ZERO non-DFS sibling offers failed validation!
 ///   - Committed state advances ONLY after `commit_ack()` following verified `local-wal` ACK!
 #[derive(Debug, Default)]
 pub struct HubVenuePublisher {
-    committed: HashMap<[String; 3], (f64, Option<u32>)>,
+    committed: HashMap<[String; 3], (f64, Option<u32>, i64)>,
 }
 
 pub struct PendingVenueBatch {
     pub bookmaker: String,
     pub envelope: HubIngestEnvelope,
-    next_committed: HashMap<[String; 3], (f64, Option<u32>)>,
+    next_committed: HashMap<[String; 3], (f64, Option<u32>, i64)>,
 }
 
 impl HubVenuePublisher {
@@ -455,7 +494,7 @@ impl HubVenuePublisher {
         let bookmaker = canonical_hub_bookmaker(book_slug)?;
         let mut upserts: Vec<HubOutcome> = Vec::new();
         let mut seen_ids: HashSet<[String; 3]> = HashSet::with_capacity(offers.len());
-        let mut seen_sigs: HashMap<[String; 3], (f64, Option<u32>)> = HashMap::with_capacity(offers.len());
+        let mut seen_sigs: HashMap<[String; 3], (f64, Option<u32>, i64)> = HashMap::with_capacity(offers.len());
         let mut invalid_non_dfs = 0usize;
 
         for o in offers {
@@ -481,12 +520,24 @@ impl HubVenuePublisher {
                 invalid_non_dfs += 1;
                 continue;
             }
-            let sig = (ho.decimal_odds, ho.limit);
-            let changed = match self.committed.get(&id) {
-                None => true,
-                Some((prev_dec, prev_lim)) => (sig.0 - *prev_dec).abs() > 1e-4 || sig.1 != *prev_lim,
+            let obs_ms = if o.observed_at_ms > 0 { o.observed_at_ms } else { Utc::now().timestamp_millis() };
+            let start_started = DateTime::parse_from_rfc3339(&ho.start_time)
+                .map(|dt| dt.timestamp_millis() <= obs_ms)
+                .unwrap_or(false);
+            let hb_ms = if o.is_live || start_started { LIVE_HEARTBEAT_MS } else { PREGAME_HEARTBEAT_MS };
+            let (changed, next_pushed_ms) = match self.committed.get(&id) {
+                None => (true, obs_ms),
+                Some((prev_dec, prev_lim, prev_ms)) => {
+                    let price_or_lim_changed = (ho.decimal_odds - *prev_dec).abs() > 1e-4 || ho.limit != *prev_lim;
+                    let heartbeat_due = obs_ms.saturating_sub(*prev_ms) >= hb_ms;
+                    if price_or_lim_changed || heartbeat_due {
+                        (true, obs_ms)
+                    } else {
+                        (false, *prev_ms)
+                    }
+                }
             };
-            seen_sigs.insert(id, sig);
+            seen_sigs.insert(id, (ho.decimal_odds, ho.limit, next_pushed_ms));
             if changed {
                 upserts.push(ho);
             }
@@ -575,23 +626,25 @@ impl HubPushConfig {
     }
 }
 
-/// Sends a single-venue explicit-identity envelope with STRICT durable WAL ACK verification & bounded backoff.
-/// Never advances committed state on a bare `HTTP 200 OK:` without `X-Abet-Receipt-Storage: local-wal`!
-pub async fn send_hub_batch_with_ack(
+/// Maximum upserts per HTTP request so large books (Matchbook 23k+, Novig 13k+) never hit the 16 MiB
+/// envelope limit or Cloudflare Worker request timeouts.
+pub const MAX_UPSERTS_PER_POST: usize = 2000;
+
+async fn post_single_envelope_with_ack(
     client: &Client,
     cfg: &HubPushConfig,
-    batch: &PendingVenueBatch,
+    bookmaker: &str,
+    envelope: &HubIngestEnvelope,
 ) -> Result<String, String> {
-    if !cfg.is_allowed(&batch.bookmaker, &batch.bookmaker) {
-        return Err(format!("book {} not in HUB_PUSH_ALLOWLIST", batch.bookmaker));
-    }
-    let raw_json = serde_json::to_vec(&batch.envelope).map_err(|e| e.to_string())?;
+    let raw_json = serde_json::to_vec(envelope).map_err(|e| e.to_string())?;
     if raw_json.len() > MAX_HUB_DECODED_BYTES {
         return Err(format!("envelope exceeds 16 MiB limit ({} bytes)", raw_json.len()));
     }
 
-    // Only compress with gzip when opted-in AND venue is in the gateway's 16-book allowlist (CODEX-27 Blocker #4)
-    let compress = cfg.use_gzip && is_gateway_gzip_allowed(&batch.bookmaker);
+    let is_worker_batch = cfg.url.contains(".workers.dev") && cfg.url.ends_with("/batch");
+    // Cloudflare Worker /batch expects plain application/json (gzip triggers HTTP 415).
+    // Direct HF Hub /ingest supports gzip for the 16-book gateway allowlist.
+    let compress = !is_worker_batch && cfg.use_gzip && is_gateway_gzip_allowed(bookmaker);
     let payload = if compress {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&raw_json).map_err(|e| e.to_string())?;
@@ -606,16 +659,22 @@ pub async fn send_hub_batch_with_ack(
         let mut req = client
             .post(&cfg.url)
             .header("Content-Type", "application/json")
-            .header("X-Bookmaker", &batch.bookmaker);
+            .header("X-Bookmaker", bookmaker);
 
         if compress {
             req = req.header("Content-Encoding", "gzip");
         }
-        if !cfg.ingest_token.is_empty() {
-            req = req.header("X-Abet-Ingest-Authorization", format!("Bearer {}", cfg.ingest_token));
-        }
-        if let Some(ref hf) = cfg.hf_read_token {
-            req = req.header("Authorization", format!("Bearer {hf}"));
+        if is_worker_batch {
+            if !cfg.ingest_token.is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", cfg.ingest_token));
+            }
+        } else {
+            if !cfg.ingest_token.is_empty() {
+                req = req.header("X-Abet-Ingest-Authorization", format!("Bearer {}", cfg.ingest_token));
+            }
+            if let Some(ref hf) = cfg.hf_read_token {
+                req = req.header("Authorization", format!("Bearer {hf}"));
+            }
         }
 
         match req.body(payload.clone()).send().await {
@@ -644,7 +703,7 @@ pub async fn send_hub_batch_with_ack(
                     Ok(ack) => return Ok(ack),
                     Err(e) => {
                         last_err = e;
-                        if status == 400 || status == 401 || status == 403 || status == 422 {
+                        if status == 400 || status == 401 || status == 403 || status == 415 || status == 422 {
                             return Err(last_err);
                         }
                     }
@@ -657,6 +716,38 @@ pub async fn send_hub_batch_with_ack(
         }
     }
     Err(last_err)
+}
+
+/// Sends a single-venue explicit-identity envelope with STRICT durable WAL ACK verification & bounded backoff.
+/// Automatically chunks large cold-start envelopes (>2,000 upserts) so every chunk stays well under 16 MiB.
+/// Never advances committed state on a bare `HTTP 200 OK:` without `X-Abet-Receipt-Storage: local-wal`!
+pub async fn send_hub_batch_with_ack(
+    client: &Client,
+    cfg: &HubPushConfig,
+    batch: &PendingVenueBatch,
+) -> Result<String, String> {
+    if !cfg.is_allowed(&batch.bookmaker, &batch.bookmaker) {
+        return Err(format!("book {} not in HUB_PUSH_ALLOWLIST", batch.bookmaker));
+    }
+    if batch.envelope.upserts.len() <= MAX_UPSERTS_PER_POST {
+        return post_single_envelope_with_ack(client, cfg, &batch.bookmaker, &batch.envelope).await;
+    }
+
+    let chunks: Vec<&[HubOutcome]> = batch.envelope.upserts.chunks(MAX_UPSERTS_PER_POST).collect();
+    let total_chunks = chunks.len();
+    let mut last_ack = String::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let env = HubIngestEnvelope {
+            upserts: chunk.to_vec(),
+            withdrawals: if idx + 1 == total_chunks {
+                batch.envelope.withdrawals.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        last_ack = post_single_envelope_with_ack(client, cfg, &batch.bookmaker, &env).await?;
+    }
+    Ok(format!("{last_ack} ({total_chunks} chunks)"))
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher};
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
+    betconstruct::{scrape_betconstruct_site, BETCONSTRUCT_VERIFIED_SITES},
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
     betr_au::scrape_betr_au,
@@ -28,13 +29,16 @@ use crate::engines::{
     build_http2_client,
     fanduel::scrape_fanduel,
     fliff::scrape_fliff,
+    gemini::scrape_gemini,
     kalshi::scrape_kalshi,
     kambi::{scrape_kambi_skin, KAMBI_VERIFIED_SKINS},
+    manifold::scrape_manifold,
     matchbook::scrape_matchbook,
     novig::scrape_novig,
     openbet_cms::{scrape_entain_cms, ENTAIN_CMS_BRANDS},
     openbet_gateway::{scrape_openbet_gateway, OPENBET_GATEWAY_BRANDS},
     polymarket::scrape_polymarket,
+    predictit::scrape_predictit,
     prizepicks::scrape_prizepicks,
     prophetx::scrape_prophetx,
     smarkets::scrape_smarkets,
@@ -73,7 +77,11 @@ struct OnceProofSummary {
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
     let mut handles = Vec::with_capacity(
-        14 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len(),
+        17 + KAMBI_VERIFIED_SKINS.len()
+            + ALTENAR_VERIFIED_BRANDS.len()
+            + BETCONSTRUCT_VERIFIED_SITES.len()
+            + OPENBET_GATEWAY_BRANDS.len()
+            + ENTAIN_CMS_BRANDS.len(),
     );
     {
         let c = client.clone();
@@ -131,8 +139,21 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_betr_au(&c).await }));
     }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_gemini(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_manifold(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_predictit(&c).await }));
+    }
     let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let bc_sem = Arc::new(tokio::sync::Semaphore::new(3));
     for skin in KAMBI_VERIFIED_SKINS {
         let c = client.clone();
         let sk = skin.clone();
@@ -152,6 +173,15 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             scrape_altenar_brand(&c, &b).await
+        }));
+    }
+    for site in BETCONSTRUCT_VERIFIED_SITES {
+        let c = client.clone();
+        let s = site.clone();
+        let sem = bc_sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            scrape_betconstruct_site(&c, &s).await
         }));
     }
     for brand in OPENBET_GATEWAY_BRANDS {
@@ -212,7 +242,7 @@ async fn cmd_once(out_dir: PathBuf) {
     let explorer_snap = build_explorer_snapshot(
         summary.generated_at.clone(),
         summary.runtime.clone(),
-        "ONCE_PROOF_77_BOOKS".to_string(),
+        format!("ONCE_PROOF_{}_BOOKS", summary.books_count),
         summary.peak_rss_mib,
         summary.total_wall_ms,
         summary.telemetry.clone(),
@@ -598,9 +628,14 @@ async fn run_cloud_actor_daemon() {
     let hub_cfg = HubPushConfig::from_env().map(Arc::new);
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
 
-    let total_books = 14 + KAMBI_VERIFIED_SKINS.len() + ALTENAR_VERIFIED_BRANDS.len() + OPENBET_GATEWAY_BRANDS.len() + ENTAIN_CMS_BRANDS.len();
+    let total_books = 17
+        + KAMBI_VERIFIED_SKINS.len()
+        + ALTENAR_VERIFIED_BRANDS.len()
+        + BETCONSTRUCT_VERIFIED_SITES.len()
+        + OPENBET_GATEWAY_BRANDS.len()
+        + ENTAIN_CMS_BRANDS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 18 shared engines, port={port}, hub_push={})...",
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 22 shared engines, port={port}, hub_push={})...",
         hub_cfg.is_some()
     );
 
@@ -656,6 +691,9 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_novig(&c, 25));
     spawn_actor!(c, scrape_fliff(&c));
     spawn_actor!(c, scrape_betr_au(&c));
+    spawn_actor!(c, scrape_gemini(&c));
+    spawn_actor!(c, scrape_manifold(&c));
+    spawn_actor!(c, scrape_predictit(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
     {
         let c = client.clone();
@@ -678,6 +716,7 @@ async fn run_cloud_actor_daemon() {
     }
     let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let bc_sem = Arc::new(tokio::sync::Semaphore::new(3));
     for skin in KAMBI_VERIFIED_SKINS {
         let sk = skin.clone();
         let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
@@ -693,6 +732,14 @@ async fn run_cloud_actor_daemon() {
         spawn_actor!(c, async {
             let _p = sem.acquire().await.ok();
             scrape_altenar_brand(&c, &b).await
+        });
+    }
+    for site in BETCONSTRUCT_VERIFIED_SITES {
+        let s = site.clone();
+        let sem = bc_sem.clone();
+        spawn_actor!(c, async {
+            let _p = sem.acquire().await.ok();
+            scrape_betconstruct_site(&c, &s).await
         });
     }
     for brand in OPENBET_GATEWAY_BRANDS {

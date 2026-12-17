@@ -69,6 +69,8 @@ pub const KAMBI_VERIFIED_SKINS: &[KambiSkin] = &[
     KambiSkin { book_name: "unibet_se", skin_code: "ubse", market: "SE", lang: "en_US", host: KAMBI_EU },
     KambiSkin { book_name: "unibet_dk", skin_code: "ubdk", market: "DK", lang: "en_US", host: KAMBI_EU },
     KambiSkin { book_name: "paf", skin_code: "paf", market: "ZZ", lang: "en_US", host: KAMBI_EU },
+    // NEW OC-W12-4 verified Kambi skin (HTTP 200 JSON)
+    KambiSkin { book_name: "coolbet", skin_code: "coolbet", market: "EE", lang: "en_US", host: KAMBI_EU },
 ];
 
 fn is_masked_kambi_403(bytes: &[u8]) -> bool {

@@ -1,17 +1,21 @@
 pub mod altenar;
+pub mod betconstruct;
 pub mod betonline;
 pub mod betopenly;
 pub mod betr_au;
 pub mod bovada;
 pub mod fanduel;
 pub mod fliff;
+pub mod gemini;
 pub mod kalshi;
 pub mod kambi;
+pub mod manifold;
 pub mod matchbook;
 pub mod novig;
 pub mod openbet_cms;
 pub mod openbet_gateway;
 pub mod polymarket;
+pub mod predictit;
 pub mod prizepicks;
 pub mod prophetx;
 pub mod smarkets;
@@ -38,19 +42,23 @@ pub enum SelectionIdentityMode {
 
 pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] = &[
     ("altenar", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("betconstruct", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betonline", SelectionIdentityMode::DocumentedLocalComposite),
     ("betopenly", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betr_au", SelectionIdentityMode::DocumentedLocalComposite),
     ("bovada", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fanduel", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fliff", SelectionIdentityMode::DocumentedLocalComposite),
+    ("gemini", SelectionIdentityMode::VerifiedNativeUpstream),
     ("kalshi", SelectionIdentityMode::DocumentedLocalComposite),
     ("kambi", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("manifold", SelectionIdentityMode::DocumentedLocalComposite),
     ("matchbook", SelectionIdentityMode::VerifiedNativeUpstream),
     ("novig", SelectionIdentityMode::VerifiedNativeUpstream),
     ("openbet_cms", SelectionIdentityMode::VerifiedNativeUpstream),
     ("openbet_gateway", SelectionIdentityMode::VerifiedNativeUpstream),
     ("polymarket", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("predictit", SelectionIdentityMode::VerifiedNativeUpstream),
     ("prizepicks", SelectionIdentityMode::DfsIsolatedNative),
     ("prophetx", SelectionIdentityMode::VerifiedNativeUpstream),
     ("smarkets", SelectionIdentityMode::VerifiedNativeUpstream),
@@ -70,8 +78,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_engine_selection_identity_registry_covers_all_18_engines() {
-        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 18);
+    fn test_engine_selection_identity_registry_covers_all_22_engines() {
+        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 22);
+        assert_eq!(
+            engine_selection_identity_mode("betconstruct"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("gemini"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("manifold"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("predictit"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
         assert_eq!(
             engine_selection_identity_mode("polymarket"),
             Some(SelectionIdentityMode::VerifiedNativeUpstream)
