@@ -15,6 +15,7 @@ use crate::rosetta::{
 };
 
 const BOL_BASE: &str = "https://abet-betonline-cloudflare-proof.abetco.workers.dev/scrape";
+const LOWVIG_BY_LEAGUE_URL: &str = "https://api-offering.lowvig.ag/api/offering/Sports/offering-by-league";
 const BOL_SPORTS: &[(&str, &str)] = &[
     ("football", "football"),
     ("basketball", "basketball"),
@@ -22,6 +23,14 @@ const BOL_SPORTS: &[(&str, &str)] = &[
     ("baseball", "baseball"),
     ("football_cfb", "football"),
     ("basketball_cbb", "basketball"),
+];
+const LOWVIG_LEAGUES: &[(&str, &str, &str, &str)] = &[
+    ("football", "nfl", "football", "NFL"),
+    ("football", "ncaa", "football", "CFB"),
+    ("basketball", "nba", "basketball", "NBA"),
+    ("basketball", "ncaa", "basketball", "NCAAB"),
+    ("hockey", "nhl", "hockey", "NHL"),
+    ("baseball", "mlb", "baseball", "MLB"),
 ];
 
 fn american_to_dec(amer: f64) -> Option<f64> {
@@ -53,16 +62,21 @@ fn positive_limit(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64()).filter(|&n| n > 0.0)
 }
 
-fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
-    let Some(go) = val.pointer("/raw_json/GameOffering") else {
-        return Vec::new();
+pub fn parse_game_offering(book: &str, go: &Value, default_sport: &str, default_league: Option<&str>, observed_ms: i64) -> Vec<CanonicalOffer> {
+    let raw_lg = go.get("League").and_then(|v| v.as_str()).unwrap_or("");
+    let league = if let Some(dl) = default_league {
+        dl.to_string()
+    } else if !raw_lg.is_empty() {
+        raw_lg.to_uppercase()
+    } else {
+        default_sport.to_uppercase()
     };
-    let league = go.get("League").and_then(|v| v.as_str()).unwrap_or(default_sport).to_string();
     let Some(games) = go.get("GamesDescription").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
     let sp = norm_sport(default_sport);
     let mut offers = Vec::new();
+    let sep = if book == "lowvig" { "_" } else { ":" };
 
     for entry in games {
         let Some(g) = entry.get("Game") else { continue };
@@ -89,7 +103,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                 if let Some((dec, amer)) = line_dec(ml) {
                     let (pred, eq) = parse_discrete_predicate("moneyline", team, None);
                     offers.push(CanonicalOffer {
-                        book: "betonline".to_string(),
+                        book: book.to_string(),
                         sport: sp.clone(),
                         league: league.clone(),
                         event_id_raw: gid.clone(),
@@ -98,7 +112,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:ml") },
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}{sep}ml") },
                         raw_market_type: "MoneyLine".to_string(),
                         raw_market_name: "Moneyline".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -108,7 +122,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:ml:{side_key}") },
+                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}{sep}ml{sep}{side_key}") },
                         selection_raw: team.clone(),
                         handicap: None,
                         price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -123,8 +137,9 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
             if let Some(sp_obj) = sl.get("SpreadLine") {
                 if let (Some(pt), Some((dec, amer))) = (sp_obj.get("Point").and_then(|v| v.as_f64()), line_dec(sp_obj)) {
                     let (pred, eq) = parse_discrete_predicate("spread", team, Some(pt));
+                    let pt_slug = format!("{:.1}", pt).replace('+', "p").replace('-', "m");
                     offers.push(CanonicalOffer {
-                        book: "betonline".to_string(),
+                        book: book.to_string(),
                         sport: sp.clone(),
                         league: league.clone(),
                         event_id_raw: gid.clone(),
@@ -133,7 +148,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:spread") },
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}{sep}spread") },
                         raw_market_type: "SpreadLine".to_string(),
                         raw_market_name: "Spread".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -143,7 +158,13 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:spread:{side_key}:{pt:+.1}") },
+                        selection_id_raw: if gid.is_empty() {
+                            String::new()
+                        } else if book == "lowvig" {
+                            format!("{gid}_spread_{side_key}_{pt_slug}")
+                        } else {
+                            format!("{gid}:spread:{side_key}:{pt:+.1}")
+                        },
                         selection_raw: format!("{team} {pt:+}"),
                         handicap: Some(pt),
                         price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -154,13 +175,13 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                 }
             }
 
-            // Total (AwayLine holds Over, HomeLine holds Under in BetOnline schema)
+            // Total (AwayLine holds Over, HomeLine holds Under in BetOnline/LowVig schema)
             if let Some(tot_obj) = sl.get("TotalLine") {
                 if let (Some(pt), Some((dec, amer))) = (tot_obj.get("Point").and_then(|v| v.as_f64()), line_dec(tot_obj)) {
                     let side_lbl = if side_key == "AwayLine" { "Over" } else { "Under" };
                     let (pred, eq) = parse_discrete_predicate("total", side_lbl, Some(pt.abs()));
                     offers.push(CanonicalOffer {
-                        book: "betonline".to_string(),
+                        book: book.to_string(),
                         sport: sp.clone(),
                         league: league.clone(),
                         event_id_raw: gid.clone(),
@@ -169,7 +190,7 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         home_team: home.clone(),
                         start_time_utc: start_iso.clone(),
                         is_live: false,
-                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:total") },
+                        market_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}{sep}total") },
                         raw_market_type: "TotalLine".to_string(),
                         raw_market_name: "Total".to_string(),
                         canonical_event_key: ev_key.clone(),
@@ -179,7 +200,11 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
                         canonical_predicate: pred,
                         equiv_mode: eq,
                         settlement_rule: "incl_ot".to_string(),
-                        selection_id_raw: if gid.is_empty() { String::new() } else { format!("{gid}:total:{side_lbl}:{:.1}", pt.abs()) },
+                        selection_id_raw: if gid.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{gid}{sep}total{sep}{side_lbl}{sep}{:.1}", pt.abs())
+                        },
                         selection_raw: format!("{side_lbl} {}", pt.abs()),
                         handicap: Some(pt.abs()),
                         price_decimal: (dec * 10000.0).round() / 10000.0,
@@ -192,6 +217,13 @@ fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<Ca
         }
     }
     offers
+}
+
+fn parse_betonline(val: &Value, default_sport: &str, observed_ms: i64) -> Vec<CanonicalOffer> {
+    let Some(go) = val.pointer("/raw_json/GameOffering").or_else(|| val.get("GameOffering")) else {
+        return Vec::new();
+    };
+    parse_game_offering("betonline", go, default_sport, None, observed_ms)
 }
 
 pub async fn scrape_betonline(client: &Client) -> BookCycleResult {
@@ -271,5 +303,143 @@ pub async fn scrape_betonline(client: &Client) -> BookCycleResult {
             masked_geo_blocked: false,
         },
         offers,
+    }
+}
+
+/// Direct LowVig scraper (`gsetting: lvnasite`, identical GameOffering schema to BetOnline).
+/// Certified GREEN_2LEG_ARB sharp book in OC-W7-1; verified HTTP 200 direct public POST.
+pub async fn scrape_lowvig(client: &Client) -> BookCycleResult {
+    let t0 = Instant::now();
+    let observed_ms = Utc::now().timestamp_millis();
+
+    let targets: Vec<(String, String, String, String)> = LOWVIG_LEAGUES
+        .iter()
+        .map(|(a, b, c, d)| ((*a).to_string(), (*b).to_string(), (*c).to_string(), (*d).to_string()))
+        .collect();
+
+    let results: Vec<_> = stream::iter(targets)
+        .map(|(api_sp, api_lg, canon_sp, canon_lg)| {
+            let client = client.clone();
+            async move {
+                let body = serde_json::json!({
+                    "Sport": api_sp,
+                    "League": api_lg,
+                    "ScheduleText": serde_json::Value::Null,
+                    "filterTime": 0
+                });
+                let resp = client
+                    .post(LOWVIG_BY_LEAGUE_URL)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("gsetting", "lvnasite")
+                    .header("Origin", "https://www.lowvig.ag")
+                    .header("Referer", "https://www.lowvig.ag/")
+                    .header("utc-offset", "0")
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err::<_, Box<dyn std::error::Error + Send + Sync>>(format!("HTTP {}", resp.status()).into());
+                }
+                let bs = resp.bytes().await?;
+                let len = bs.len();
+                let val: Value = serde_json::from_slice(&bs)?;
+                let offs = val
+                    .get("GameOffering")
+                    .map(|go| parse_game_offering("lowvig", go, &canon_sp, Some(&canon_lg), observed_ms))
+                    .unwrap_or_default();
+                Ok((canon_sp, offs, len))
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut all_offers: HashMap<String, CanonicalOffer> = HashMap::new();
+    let mut raw_bytes = 0usize;
+    let mut http_reqs = 0usize;
+    let mut errors = 0usize;
+    let mut active_sports: HashSet<String> = HashSet::new();
+
+    for r in results {
+        match r {
+            Ok((sp, offs, rb)) => {
+                http_reqs += 1;
+                raw_bytes += rb;
+                if !offs.is_empty() {
+                    active_sports.insert(sp);
+                }
+                for o in offs {
+                    all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_id_raw), o);
+                }
+            }
+            Err(_) => errors += 1,
+        }
+    }
+
+    let offers: Vec<CanonicalOffer> = all_offers.into_values().collect();
+    let leagues: HashSet<&str> = offers.iter().map(|o| o.league.as_str()).collect();
+    let events: HashSet<&str> = offers.iter().map(|o| o.event_id_raw.as_str()).collect();
+    let fams: HashSet<&str> = offers.iter().map(|o| o.canonical_market_family.as_str()).collect();
+    let limits_cnt = offers.iter().filter(|o| o.limit_usd.is_some()).count();
+    let cycle_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    BookCycleResult {
+        telemetry: BookTelemetry {
+            book: "lowvig".to_string(),
+            engine: "betonline".to_string(),
+            cycle_ms,
+            tier0_ms: cycle_ms,
+            http_requests: http_reqs,
+            raw_kb: ((raw_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            sports_active: active_sports.len(),
+            leagues_count: leagues.len(),
+            upstream_total_events: None,
+            captured_events: events.len(),
+            completeness_pct: 100.0,
+            total_offers: offers.len(),
+            prop_offers: 0,
+            discrete_equiv_offers: 0,
+            offers_with_limit_usd: limits_cnt,
+            market_families_count: fams.len(),
+            errors_count: errors,
+            masked_geo_blocked: false,
+        },
+        offers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_lowvig_game_offering_parser_clean_ids() {
+        let sample = json!({
+            "League": "NFL",
+            "GamesDescription": [{
+                "Game": {
+                    "GameId": 551234,
+                    "AwayTeam": "San Francisco 49ers",
+                    "HomeTeam": "Los Angeles Chargers",
+                    "WagerCutOff": "2026-12-18T01:15:00Z",
+                    "Limit": { "MoneyLine": 5000.0, "Spread": 10000.0, "Total": 5000.0 },
+                    "AwayLine": {
+                        "MoneyLine": { "Line": -590.0 },
+                        "SpreadLine": { "Point": -10.5, "Line": -108.0 },
+                        "TotalLine": { "Point": 50.5, "Line": -110.0 }
+                    },
+                    "HomeLine": {
+                        "MoneyLine": { "Line": 440.0 },
+                        "SpreadLine": { "Point": 10.5, "Line": -112.0 },
+                        "TotalLine": { "Point": 50.5, "Line": -110.0 }
+                    }
+                }
+            }]
+        });
+        let offs = parse_game_offering("lowvig", &sample, "football", Some("NFL"), 1797500000000);
+        assert_eq!(offs.len(), 6);
+        assert!(offs.iter().all(|o| o.book == "lowvig" && !o.market_id_raw.contains(':') && !o.selection_id_raw.contains(':')));
     }
 }

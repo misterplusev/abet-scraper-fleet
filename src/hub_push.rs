@@ -120,6 +120,9 @@ pub fn canonical_hub_bookmaker(book: &str) -> Option<&'static str> {
         "kalshi" => Some("Kalshi"),
         "polymarket" => Some("Polymarket_Intl"),
         "betonline" => Some("BetOnline"),
+        "lowvig" => Some("LowVig"),
+        "bookmaker" => Some("BookMaker"),
+        "betway" => Some("Betway"),
         "betrivers_pa" | "betrivers_nj" | "betrivers_ny" | "betrivers_il" | "betrivers_mi" | "betrivers_on"
         | "betrivers_co" | "betrivers_va" | "betrivers_in" | "betrivers_ia" | "betrivers_oh"
         | "betrivers_wv" | "betrivers_az" | "betrivers_md" => Some("BetRivers"),

@@ -3,6 +3,8 @@ pub mod betconstruct;
 pub mod betonline;
 pub mod betopenly;
 pub mod betr_au;
+pub mod betway;
+pub mod bookmaker;
 pub mod bovada;
 pub mod fanduel;
 pub mod fliff;
@@ -46,6 +48,8 @@ pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] =
     ("betonline", SelectionIdentityMode::DocumentedLocalComposite),
     ("betopenly", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betr_au", SelectionIdentityMode::DocumentedLocalComposite),
+    ("betway", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("bookmaker", SelectionIdentityMode::DocumentedLocalComposite),
     ("bovada", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fanduel", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fliff", SelectionIdentityMode::DocumentedLocalComposite),
@@ -78,8 +82,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_engine_selection_identity_registry_covers_all_22_engines() {
-        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 22);
+    fn test_engine_selection_identity_registry_covers_all_24_engines() {
+        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 24);
+        assert_eq!(
+            engine_selection_identity_mode("betway"),
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("bookmaker"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
         assert_eq!(
             engine_selection_identity_mode("betconstruct"),
             Some(SelectionIdentityMode::VerifiedNativeUpstream)

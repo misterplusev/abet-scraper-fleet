@@ -22,9 +22,11 @@ use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher}
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betconstruct::{scrape_betconstruct_site, BETCONSTRUCT_VERIFIED_SITES},
-    betonline::scrape_betonline,
+    betonline::{scrape_betonline, scrape_lowvig},
     betopenly::scrape_betopenly,
     betr_au::scrape_betr_au,
+    betway::scrape_betway,
+    bookmaker::scrape_bookmaker,
     bovada::scrape_bovada,
     build_http2_client,
     fanduel::scrape_fanduel,
@@ -77,7 +79,7 @@ struct OnceProofSummary {
 
 async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> Vec<BookCycleResult> {
     let mut handles = Vec::with_capacity(
-        17 + KAMBI_VERIFIED_SKINS.len()
+        20 + KAMBI_VERIFIED_SKINS.len()
             + ALTENAR_VERIFIED_BRANDS.len()
             + BETCONSTRUCT_VERIFIED_SITES.len()
             + OPENBET_GATEWAY_BRANDS.len()
@@ -150,6 +152,18 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
     {
         let c = client.clone();
         handles.push(tokio::spawn(async move { scrape_predictit(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_lowvig(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_bookmaker(&c).await }));
+    }
+    {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { scrape_betway(&c).await }));
     }
     let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
@@ -628,14 +642,14 @@ async fn run_cloud_actor_daemon() {
     let hub_cfg = HubPushConfig::from_env().map(Arc::new);
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
 
-    let total_books = 17
+    let total_books = 20
         + KAMBI_VERIFIED_SKINS.len()
         + ALTENAR_VERIFIED_BRANDS.len()
         + BETCONSTRUCT_VERIFIED_SITES.len()
         + OPENBET_GATEWAY_BRANDS.len()
         + ENTAIN_CMS_BRANDS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 22 shared engines, port={port}, hub_push={})...",
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 24 shared engines, port={port}, hub_push={})...",
         hub_cfg.is_some()
     );
 
@@ -694,6 +708,9 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!(c, scrape_gemini(&c));
     spawn_actor!(c, scrape_manifold(&c));
     spawn_actor!(c, scrape_predictit(&c));
+    spawn_actor!(c, scrape_lowvig(&c));
+    spawn_actor!(c, scrape_bookmaker(&c));
+    spawn_actor!(c, scrape_betway(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
     {
         let c = client.clone();
