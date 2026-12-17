@@ -22,18 +22,23 @@ use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher}
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betconstruct::{scrape_betconstruct_site, BETCONSTRUCT_VERIFIED_SITES},
-    betonline::{scrape_betonline, scrape_lowvig},
+    betmgm::scrape_betmgm,
+    betonline::scrape_betonline,
     betopenly::scrape_betopenly,
     betr_au::scrape_betr_au,
     betway::scrape_betway,
     bookmaker::scrape_bookmaker,
     bovada::scrape_bovada,
     build_http2_client,
+    draftkings::scrape_draftkings,
+    espnbet::scrape_espnbet,
     fanduel::scrape_fanduel,
     fliff::scrape_fliff,
     gemini::scrape_gemini,
+    hardrock::scrape_hardrock,
     kalshi::scrape_kalshi,
     kambi::{scrape_kambi_skin, KAMBI_VERIFIED_SKINS},
+    lowvig::scrape_lowvig,
     manifold::scrape_manifold,
     matchbook::scrape_matchbook,
     novig::scrape_novig,
@@ -641,16 +646,32 @@ async fn main() {
 async fn run_cloud_actor_daemon() {
     let hub_cfg = HubPushConfig::from_env().map(Arc::new);
     let port: u16 = std::env::var("ABET_PROOF_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7860);
+    let book_filter: Option<std::collections::HashSet<String>> = std::env::var("FLEET_BOOK_FILTER")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .filter(|s: &std::collections::HashSet<String>| !s.is_empty());
+    let enabled_book = |slug: &str| -> bool {
+        match &book_filter {
+            Some(set) => set.contains(&slug.to_ascii_lowercase()),
+            None => true,
+        }
+    };
 
-    let total_books = 20
+    let total_books = 24
         + KAMBI_VERIFIED_SKINS.len()
         + ALTENAR_VERIFIED_BRANDS.len()
         + BETCONSTRUCT_VERIFIED_SITES.len()
         + OPENBET_GATEWAY_BRANDS.len()
         + ENTAIN_CMS_BRANDS.len();
     println!(
-        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 24 shared engines, port={port}, hub_push={})...",
-        hub_cfg.is_some()
+        "[abet-scraper-fleet] Starting TRUE ZERO-BARRIER cloud actor daemon + Bloomberg Explorer ({total_books} books, 29 per-book/shared engines, port={port}, hub_push={}, filter={:?})...",
+        hub_cfg.is_some(),
+        book_filter.as_ref().map(|s| s.len())
     );
 
     let client = build_http2_client();
@@ -658,61 +679,103 @@ async fn run_cloud_actor_daemon() {
     let store = Arc::new(Mutex::new(LiveFleetStore::default()));
     let started_at = Instant::now();
 
-    // Spawn 39 completely independent cloud book actors with per-venue explicit-identity Hub WAL ACK!
     macro_rules! spawn_actor {
-        ($c_ident:ident, $call:expr) => {{
-            let $c_ident = client.clone();
-            let tr = tracker.clone();
-            let st = store.clone();
-            let hcfg = hub_cfg.clone();
-            tokio::spawn(async move {
-                let mut pub_state = HubVenuePublisher::default();
-                loop {
-                    let res = $call.await;
-                    let _ = tr.lock().unwrap().ingest(&res.offers);
-                    let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
-                    let bk = res.telemetry.book.clone();
-                    if let Some(ref cfg) = hcfg {
-                        if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
-                            if cfg.is_allowed(&bk, &batch.bookmaker) {
-                                if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
-                                    pub_state.commit_ack(batch);
+        ($slug:expr, $c_ident:ident, $call:expr) => {{
+            if enabled_book($slug) {
+                let $c_ident = client.clone();
+                let tr = tracker.clone();
+                let st = store.clone();
+                let hcfg = hub_cfg.clone();
+                tokio::spawn(async move {
+                    let mut pub_state = HubVenuePublisher::default();
+                    loop {
+                        let res = $call.await;
+                        let _ = tr.lock().unwrap().ingest(&res.offers);
+                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+                        let bk = res.telemetry.book.clone();
+                        if let Some(ref cfg) = hcfg {
+                            if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
+                                if cfg.is_allowed(&bk, &batch.bookmaker) {
+                                    if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
+                                        pub_state.commit_ack(batch);
+                                    }
                                 }
                             }
                         }
+                        {
+                            let mut s = st.lock().unwrap();
+                            *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                            s.telemetry_by_book.insert(bk.clone(), res.telemetry);
+                            s.offers_by_book.insert(bk, res.offers);
+                        }
                     }
-                    {
-                        let mut s = st.lock().unwrap();
-                        *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
-                        s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                        s.offers_by_book.insert(bk, res.offers);
-                    }
-                }
-            });
+                });
+            }
         }};
     }
 
-    spawn_actor!(c, scrape_fanduel(&c, 0));
-    spawn_actor!(c, scrape_matchbook(&c));
-    spawn_actor!(c, scrape_kalshi(&c));
-    spawn_actor!(c, scrape_polymarket(&c));
-    spawn_actor!(c, scrape_betonline(&c));
-    spawn_actor!(c, scrape_prophetx(&c, 35));
-    spawn_actor!(c, scrape_betopenly(&c));
-    spawn_actor!(c, scrape_bovada(&c));
-    spawn_actor!(c, scrape_smarkets(&c));
-    spawn_actor!(c, scrape_underdog(&c));
-    spawn_actor!(c, scrape_novig(&c, 25));
-    spawn_actor!(c, scrape_fliff(&c));
-    spawn_actor!(c, scrape_betr_au(&c));
-    spawn_actor!(c, scrape_gemini(&c));
-    spawn_actor!(c, scrape_manifold(&c));
-    spawn_actor!(c, scrape_predictit(&c));
-    spawn_actor!(c, scrape_lowvig(&c));
-    spawn_actor!(c, scrape_bookmaker(&c));
-    spawn_actor!(c, scrape_betway(&c));
+    macro_rules! spawn_paced_actor {
+        ($slug:expr, $sleep_s:expr, $c_ident:ident, $call:expr) => {{
+            if enabled_book($slug) {
+                let $c_ident = client.clone();
+                let tr = tracker.clone();
+                let st = store.clone();
+                let hcfg = hub_cfg.clone();
+                tokio::spawn(async move {
+                    let mut pub_state = HubVenuePublisher::default();
+                    loop {
+                        let res = $call.await;
+                        let _ = tr.lock().unwrap().ingest(&res.offers);
+                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+                        let bk = res.telemetry.book.clone();
+                        if let Some(ref cfg) = hcfg {
+                            if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
+                                if cfg.is_allowed(&bk, &batch.bookmaker) {
+                                    if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
+                                        pub_state.commit_ack(batch);
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            let mut s = st.lock().unwrap();
+                            *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                            s.telemetry_by_book.insert(bk.clone(), res.telemetry);
+                            s.offers_by_book.insert(bk, res.offers);
+                        }
+                        tokio::time::sleep(Duration::from_secs($sleep_s)).await;
+                    }
+                });
+            }
+        }};
+    }
+
+    spawn_actor!("fanduel", c, scrape_fanduel(&c, 0));
+    spawn_actor!("matchbook", c, scrape_matchbook(&c));
+    spawn_actor!("kalshi", c, scrape_kalshi(&c));
+    spawn_actor!("polymarket", c, scrape_polymarket(&c));
+    spawn_actor!("betonline", c, scrape_betonline(&c));
+    spawn_actor!("prophetx", c, scrape_prophetx(&c, 35));
+    spawn_actor!("betopenly", c, scrape_betopenly(&c));
+    spawn_actor!("bovada", c, scrape_bovada(&c));
+    spawn_actor!("smarkets", c, scrape_smarkets(&c));
+    spawn_actor!("underdog", c, scrape_underdog(&c));
+    spawn_actor!("novig", c, scrape_novig(&c, 25));
+    spawn_actor!("fliff", c, scrape_fliff(&c));
+    spawn_actor!("betr_au", c, scrape_betr_au(&c));
+    spawn_actor!("gemini_predictions", c, scrape_gemini(&c));
+    spawn_actor!("manifold", c, scrape_manifold(&c));
+    spawn_actor!("predictit", c, scrape_predictit(&c));
+    spawn_actor!("lowvig", c, scrape_lowvig(&c));
+    spawn_actor!("bookmaker", c, scrape_bookmaker(&c));
+    spawn_actor!("betway", c, scrape_betway(&c));
+    // Dedicated per-book Rust US-regulated modules (`reqwest + rustls` via budget-capped shared proxy cache; 60s check loop)
+    spawn_paced_actor!("draftkings", 60, c, scrape_draftkings(&c));
+    spawn_paced_actor!("betmgm", 60, c, scrape_betmgm(&c));
+    spawn_paced_actor!("hardrock", 60, c, scrape_hardrock(&c));
+    spawn_paced_actor!("espnbet", 60, c, scrape_espnbet(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
-    {
+    if enabled_book("prizepicks") {
         let c = client.clone();
         let tr = tracker.clone();
         let st = store.clone();
@@ -738,7 +801,7 @@ async fn run_cloud_actor_daemon() {
         let sk = skin.clone();
         let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
         let sem = kambi_sem.clone();
-        spawn_actor!(c, async {
+        spawn_actor!(sk.book_name, c, async {
             let _p = sem.acquire().await.ok();
             scrape_kambi_skin(&c, &sk, deep_n).await
         });
@@ -746,7 +809,7 @@ async fn run_cloud_actor_daemon() {
     for brand in ALTENAR_VERIFIED_BRANDS {
         let b = brand.clone();
         let sem = altenar_sem.clone();
-        spawn_actor!(c, async {
+        spawn_actor!(b.book_name, c, async {
             let _p = sem.acquire().await.ok();
             scrape_altenar_brand(&c, &b).await
         });
@@ -754,18 +817,18 @@ async fn run_cloud_actor_daemon() {
     for site in BETCONSTRUCT_VERIFIED_SITES {
         let s = site.clone();
         let sem = bc_sem.clone();
-        spawn_actor!(c, async {
+        spawn_actor!(s.book_name, c, async {
             let _p = sem.acquire().await.ok();
             scrape_betconstruct_site(&c, &s).await
         });
     }
     for brand in OPENBET_GATEWAY_BRANDS {
         let b = brand.clone();
-        spawn_actor!(c, scrape_openbet_gateway(&c, &b));
+        spawn_actor!(b.book_name, c, scrape_openbet_gateway(&c, &b));
     }
     for brand in ENTAIN_CMS_BRANDS {
         let b = brand.clone();
-        spawn_actor!(c, scrape_entain_cms(&c, &b));
+        spawn_actor!(b.book_name, c, scrape_entain_cms(&c, &b));
     }
 
     serve_explorer_http(port, started_at, current_rss_mib, tracker, store).await;

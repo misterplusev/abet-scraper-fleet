@@ -1,16 +1,21 @@
 pub mod altenar;
 pub mod betconstruct;
+pub mod betmgm;
 pub mod betonline;
 pub mod betopenly;
 pub mod betr_au;
 pub mod betway;
 pub mod bookmaker;
 pub mod bovada;
+pub mod draftkings;
+pub mod espnbet;
 pub mod fanduel;
 pub mod fliff;
 pub mod gemini;
+pub mod hardrock;
 pub mod kalshi;
 pub mod kambi;
+pub mod lowvig;
 pub mod manifold;
 pub mod matchbook;
 pub mod novig;
@@ -21,6 +26,7 @@ pub mod predictit;
 pub mod prizepicks;
 pub mod prophetx;
 pub mod smarkets;
+pub mod theoddsapi_shared;
 pub mod underdog;
 
 use std::time::Duration;
@@ -45,17 +51,22 @@ pub enum SelectionIdentityMode {
 pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] = &[
     ("altenar", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betconstruct", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("betmgm", SelectionIdentityMode::DocumentedLocalComposite),
     ("betonline", SelectionIdentityMode::DocumentedLocalComposite),
     ("betopenly", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betr_au", SelectionIdentityMode::DocumentedLocalComposite),
     ("betway", SelectionIdentityMode::VerifiedNativeUpstream),
     ("bookmaker", SelectionIdentityMode::DocumentedLocalComposite),
     ("bovada", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("draftkings", SelectionIdentityMode::DocumentedLocalComposite),
+    ("espnbet", SelectionIdentityMode::DocumentedLocalComposite),
     ("fanduel", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fliff", SelectionIdentityMode::DocumentedLocalComposite),
     ("gemini", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("hardrock", SelectionIdentityMode::DocumentedLocalComposite),
     ("kalshi", SelectionIdentityMode::DocumentedLocalComposite),
     ("kambi", SelectionIdentityMode::VerifiedNativeUpstream),
+    ("lowvig", SelectionIdentityMode::DocumentedLocalComposite),
     ("manifold", SelectionIdentityMode::DocumentedLocalComposite),
     ("matchbook", SelectionIdentityMode::VerifiedNativeUpstream),
     ("novig", SelectionIdentityMode::VerifiedNativeUpstream),
@@ -82,8 +93,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_engine_selection_identity_registry_covers_all_24_engines() {
-        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 24);
+    fn test_engine_selection_identity_registry_covers_all_29_engines() {
+        assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 29);
+        assert_eq!(
+            engine_selection_identity_mode("draftkings"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("betmgm"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("hardrock"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("espnbet"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
+        assert_eq!(
+            engine_selection_identity_mode("lowvig"),
+            Some(SelectionIdentityMode::DocumentedLocalComposite)
+        );
         assert_eq!(
             engine_selection_identity_mode("betway"),
             Some(SelectionIdentityMode::VerifiedNativeUpstream)

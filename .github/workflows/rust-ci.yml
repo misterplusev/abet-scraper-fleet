@@ -17,3 +17,9 @@ jobs:
         run: cargo build --release
       - name: Verify binary size
         run: ls -lh target/release/abet-scraper-fleet
+      - name: Upload Linux x86_64 release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: abet-scraper-fleet-linux-x86_64
+          path: target/release/abet-scraper-fleet
+          retention-days: 7

@@ -20,14 +20,31 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use flate2::{write::GzEncoder, Compression};
 use reqwest::Client;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::rosetta::CanonicalOffer;
+
+static HUB_PUSH_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn hub_push_semaphore() -> Arc<Semaphore> {
+    HUB_PUSH_SEM
+        .get_or_init(|| {
+            let max_conc = std::env::var("HUB_PUSH_CONCURRENCY")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1 && n <= 8)
+                .unwrap_or(2);
+            Arc::new(Semaphore::new(max_conc))
+        })
+        .clone()
+}
 
 pub const MAX_HUB_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -114,6 +131,10 @@ pub struct HubIngestEnvelope {
 pub fn canonical_hub_bookmaker(book: &str) -> Option<&'static str> {
     match book {
         "fanduel" => Some("FanDuel"),
+        "draftkings" => Some("DraftKings"),
+        "betmgm" => Some("BetMGM"),
+        "hardrock" | "hardrockbet" => Some("HardRock"),
+        "espnbet" => Some("ESPNBet"),
         "matchbook" => Some("Matchbook"),
         "prophetx" => Some("ProphetX"),
         "betopenly" => Some("BetOpenly"),
@@ -413,8 +434,18 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
     };
 
     let duration = rosetta_duration(&o.canonical_market_family, &o.settlement_rule, &o.sport);
-    let unit = rosetta_unit(&o.sport, &league);
-    let settlement = if scope == "GAME" { "game" } else { "" };
+    // For PLAYER scope, leave `unit` empty so receiver Rosetta (`translate.rs:329`) derives exact stat unit
+    // (sending "points" on rebounds/assists/yards/sog caused Rosetta `gap("unit", "points")` rejection!).
+    let unit = if scope == "PLAYER" { "" } else { rosetta_unit(&o.sport, &league) };
+    // For PLAYER scope, standard sportsbooks require explicit `"void_on_dnp"` settlement (exchanges use receiver default).
+    let is_exchange_prop = matches!(bookmaker, "Polymarket_Intl" | "Kalshi" | "Novig");
+    let settlement = if scope == "GAME" {
+        "game"
+    } else if scope == "PLAYER" && !is_exchange_prop {
+        "void_on_dnp"
+    } else {
+        ""
+    };
     let ways = match o.canonical_market_family.as_str() {
         "moneyline_3way" => Some(3),
         "moneyline" | "spread" | "alt_spread" | "total" | "alt_total" => Some(2),
@@ -423,8 +454,12 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
     let tie_rule = rosetta_tie_rule(bookmaker, &league, &o.canonical_market_family, duration);
 
     let (player_name, stat_type, raw_criterion) = if scope == "PLAYER" {
-        let stat = o.canonical_market_family.strip_prefix("prop_").unwrap_or(&o.canonical_market_family);
-        (Some(o.subject.clone()), Some(stat.to_string()), Some(stat.to_string()))
+        let raw_stat = o.canonical_market_family.strip_prefix("prop_").unwrap_or(&o.canonical_market_family);
+        let canon_stat = match raw_stat {
+            "threes_made" | "three_pointers" => "threes",
+            other => other,
+        };
+        (Some(o.subject.clone()), Some(canon_stat.to_string()), Some(canon_stat.to_string()))
     } else {
         (None, None, None)
     };
@@ -466,10 +501,10 @@ pub fn offer_to_hub_outcome(bookmaker: &str, o: &CanonicalOffer) -> Option<HubOu
     })
 }
 
-/// Confirmation heartbeat cadence so unchanged halftime / timeout live lines never age past the Hub's
-/// 300s `inPlayMs` freshness cutoff while identical back-to-back sweeps remain zero-overhead.
-pub const LIVE_HEARTBEAT_MS: i64 = 90_000;
-pub const PREGAME_HEARTBEAT_MS: i64 = 900_000;
+/// Confirmation heartbeat cadence so unchanged live & pregame lines stay fresh without WAL flooding.
+/// Price/limit changes ALWAYS push immediately (0ms wait); these only re-stamp unchanged quotes.
+pub const LIVE_HEARTBEAT_MS: i64 = 15_000;
+pub const PREGAME_HEARTBEAT_MS: i64 = 60_000;
 
 /// Per-venue explicit-identity diffing state machine:
 ///   - Sweep 1 (baseline): emits ALL valid offers as `upserts` (`withdrawals = []`).
@@ -656,7 +691,10 @@ async fn post_single_envelope_with_ack(
         raw_json
     };
 
-    let delays_ms = [200u64, 600, 1500];
+    let sem = hub_push_semaphore();
+    let _permit = sem.acquire_owned().await.map_err(|e| format!("hub push semaphore closed: {e}"))?;
+
+    let delays_ms = [250u64, 800, 2000];
     let mut last_err = String::from("no attempts");
     for (attempt, delay) in delays_ms.iter().enumerate() {
         let mut req = client
@@ -868,5 +906,22 @@ mod tests {
         let mut poly_bad_player = poly_ok;
         poly_bad_player.subject = "yes".to_string();
         assert!(offer_to_hub_outcome("Polymarket_Intl", &poly_bad_player).is_none());
+
+        // 9. Sportsbook player props emit empty rosetta.unit + void_on_dnp settlement so Hub /v1/props marries them!
+        let mut sb_prop = mk_offer("betrivers_pa", "m_prop_1", "s_prop_1", "Over", 1.91, None, "2026-12-17T23:00:00Z", "incl_ot");
+        sb_prop.canonical_market_family = "prop_rebounds".to_string();
+        sb_prop.subject = "LeBron James".to_string();
+        sb_prop.handicap = Some(7.5);
+        let mapped_prop = offer_to_hub_outcome("BetRivers", &sb_prop).expect("sportsbook player prop must map cleanly");
+        assert_eq!(mapped_prop.market_scope, "PLAYER");
+        assert_eq!(mapped_prop.rosetta.unit, "");
+        assert_eq!(mapped_prop.rosetta.settlement, "void_on_dnp");
+        assert_eq!(mapped_prop.stat_type.as_deref(), Some("rebounds"));
+        assert_eq!(canonical_hub_bookmaker("draftkings"), Some("DraftKings"));
+        assert_eq!(canonical_hub_bookmaker("betmgm"), Some("BetMGM"));
+        assert_eq!(canonical_hub_bookmaker("hardrock"), Some("HardRock"));
+        assert_eq!(canonical_hub_bookmaker("espnbet"), Some("ESPNBet"));
+        assert_eq!(LIVE_HEARTBEAT_MS, 15_000);
+        assert_eq!(PREGAME_HEARTBEAT_MS, 60_000);
     }
 }
