@@ -702,11 +702,16 @@ async fn run_cloud_actor_daemon() {
                                 }
                             }
                         }
+                        let cycle_ms = res.telemetry.cycle_ms;
                         {
                             let mut s = st.lock().unwrap();
                             *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
                             s.telemetry_by_book.insert(bk.clone(), res.telemetry);
                             s.offers_by_book.insert(bk, res.offers);
+                        }
+                        // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors (e.g. FanDuel without FANDUEL_PUBLIC_AK)
+                        if !sweep_ok && cycle_ms < 50.0 {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
                         }
                     }
                 });
