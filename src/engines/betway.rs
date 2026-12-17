@@ -408,7 +408,7 @@ mod tests {
             },
             "outcomes": {
                 "2739215433": {
-                    "id": 2739215433,
+                    "id": 2739215433i64,
                     "eventId": 17625141,
                     "marketId": 672157767,
                     "name": { "default": "Philadelphia 76ers" },
@@ -418,7 +418,7 @@ mod tests {
                     "suspended": false
                 },
                 "2739215434": {
-                    "id": 2739215434,
+                    "id": 2739215434i64,
                     "eventId": 17625141,
                     "marketId": 672157767,
                     "name": { "default": "Dallas Mavericks" },
