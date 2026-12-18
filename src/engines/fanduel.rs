@@ -14,7 +14,27 @@ use crate::rosetta::{
     norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
 };
 
-const FD_BASE: &str = "https://sbapi.nj.sportsbook.fanduel.com/api";
+const FD_DEFAULT_STATE: &str = "az";
+
+fn resolve_fd_base() -> String {
+    let st = std::env::var("FANDUEL_STATE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or_else(|| FD_DEFAULT_STATE.to_string());
+    format!("https://sbapi.{st}.sportsbook.fanduel.com/api")
+}
+
+const FD_CUSTOM_PAGES: &[(&str, &str)] = &[
+    ("nfl", "football"),
+    ("nba", "basketball"),
+    ("nhl", "hockey"),
+    ("mlb", "baseball"),
+    ("ncaaf", "football"),
+    ("ncaab", "basketball"),
+    ("wncaab", "basketball"),
+    ("soccer", "soccer"),
+];
 
 /// Reads FanDuel's public web guest app key from env (`FANDUEL_PUBLIC_AK`) so zero
 /// client-key constants are embedded in source (closing CODEX-26 hygiene audit).
@@ -253,19 +273,22 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
         };
     };
 
+    let fd_base = resolve_fd_base();
     let mut fd_pages: Vec<(String, String)> = FD_SPORTS
         .iter()
         .map(|(et_id, sp)| {
             (
-                format!("{FD_BASE}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={fd_ak}"),
+                format!("{fd_base}/content-managed-page?page=SPORT&eventTypeId={et_id}&_ak={fd_ak}"),
                 (*sp).to_string(),
             )
         })
         .collect();
-    fd_pages.push((
-        format!("{FD_BASE}/content-managed-page?page=CUSTOM&customPageId=nfl&_ak={fd_ak}"),
-        "football".to_string(),
-    ));
+    for (cp_id, sp) in FD_CUSTOM_PAGES {
+        fd_pages.push((
+            format!("{fd_base}/content-managed-page?page=CUSTOM&customPageId={cp_id}&_ak={fd_ak}"),
+            (*sp).to_string(),
+        ));
+    }
     let sport_results: Vec<_> = stream::iter(fd_pages)
         .map(|(url, sp)| {
             let client = client.clone();
@@ -282,6 +305,7 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                     for (eid, ev) in evs {
                         let nm = ev.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         if nm.contains(" @ ") || nm.contains(" v ") || nm.contains(" vs ") {
+                            let is_live = ev.get("inPlay").and_then(|v| v.as_bool()).unwrap_or(false);
                             let cid = ev
                                 .get("competitionId")
                                 .map(|v| match v {
@@ -296,7 +320,15 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_ascii_lowercase();
-                            let prio = if cname.contains("nfl") || cname.contains("nba") || cname.contains("nhl") { 0 } else { 1 };
+                            let prio = if is_live {
+                                0
+                            } else if cname.contains("nfl") || cname.contains("nba") || cname.contains("nhl") {
+                                1
+                            } else if cname.contains("ncaa") || cname.contains("premier league") || cname.contains("ufc") {
+                                2
+                            } else {
+                                3
+                            };
                             matchups.push((prio, sp.clone(), eid.clone()));
                         }
                     }
@@ -304,7 +336,7 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sp, offs, matchups, raw_len))
             }
         })
-        .buffer_unordered(14)
+        .buffer_unordered(16)
         .collect()
         .await;
 
@@ -335,18 +367,25 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
     }
 
     matchups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    let deep_targets: Vec<(String, String)> = matchups.into_iter().take(max_deep_events).map(|(_, sp, eid)| (sp, eid)).collect();
+    let mut seen_eids: HashSet<String> = HashSet::new();
+    let deep_targets: Vec<(String, String)> = matchups
+        .into_iter()
+        .filter(|(_, _, eid)| seen_eids.insert(eid.clone()))
+        .take(max_deep_events)
+        .map(|(_, sp, eid)| (sp, eid))
+        .collect();
 
     if !deep_targets.is_empty() {
         let deep_results: Vec<_> = stream::iter(deep_targets)
             .map(|(sp, eid)| {
                 let client = client.clone();
                 let ak = fd_ak.clone();
+                let base_host = fd_base.clone();
                 async move {
                     let base_qs = format!(
                         "eventId={eid}&_ak={ak}&useCombinedTouchdownsVirtualMarket=true&useQuickBets=true&useQuickBetsMLB=true"
                     );
-                    let base_url = format!("{FD_BASE}/event-page?{base_qs}");
+                    let base_url = format!("{base_host}/event-page?{base_qs}");
                     let resp = client.get(&base_url).send().await?;
                     let b0 = resp.bytes().await?;
                     let mut rb = b0.len();
@@ -372,8 +411,9 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                             let client = client.clone();
                             let sp = sp.clone();
                             let bq = base_qs.clone();
+                            let host = base_host.clone();
                             async move {
-                                let u = format!("{FD_BASE}/event-page?{bq}&tab={sl}");
+                                let u = format!("{host}/event-page?{bq}&tab={sl}");
                                 let r = client.get(&u).send().await.ok()?;
                                 let bs = r.bytes().await.ok()?;
                                 let len = bs.len();

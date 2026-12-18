@@ -15,7 +15,7 @@ use chrono::Utc;
 use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-use crate::delta::DeltaTracker;
+use crate::delta::{delta_to_stream_frame, BookHeartbeat, DeltaTracker};
 use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher};
@@ -677,7 +677,12 @@ async fn run_cloud_actor_daemon() {
     let client = build_http2_client();
     let tracker = Arc::new(Mutex::new(DeltaTracker::default()));
     let store = Arc::new(Mutex::new(LiveFleetStore::default()));
+    let (telemetry_tx, _) = tokio::sync::broadcast::channel::<String>(4096);
     let started_at = Instant::now();
+    let fanduel_deep_events: usize = std::env::var("FANDUEL_DEEP_EVENTS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(24);
 
     macro_rules! spawn_actor {
         ($slug:expr, $c_ident:ident, $call:expr) => {{
@@ -686,13 +691,17 @@ async fn run_cloud_actor_daemon() {
                 let tr = tracker.clone();
                 let st = store.clone();
                 let hcfg = hub_cfg.clone();
+                let ttx = telemetry_tx.clone();
                 tokio::spawn(async move {
                     let mut pub_state = HubVenuePublisher::default();
                     loop {
                         let res = $call.await;
-                        let _ = tr.lock().unwrap().ingest(&res.offers);
+                        let deltas = tr.lock().unwrap().ingest(&res.offers);
                         let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
                         let bk = res.telemetry.book.clone();
+                        let offers_len = res.offers.len();
+                        let cycle_ms = res.telemetry.cycle_ms;
+                        let errors_cnt = res.telemetry.errors_count;
                         if let Some(ref cfg) = hcfg {
                             if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
                                 if cfg.is_allowed(&bk, &batch.bookmaker) {
@@ -702,12 +711,33 @@ async fn run_cloud_actor_daemon() {
                                 }
                             }
                         }
-                        let cycle_ms = res.telemetry.cycle_ms;
-                        {
+                        let cyc_num = {
                             let mut s = st.lock().unwrap();
-                            *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                            let entry = s.cycles_by_book.entry(bk.clone()).or_insert(0);
+                            *entry += 1;
+                            let n = *entry;
                             s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                            s.offers_by_book.insert(bk, res.offers);
+                            s.offers_by_book.insert(bk.clone(), res.offers);
+                            n
+                        };
+                        if ttx.receiver_count() > 0 {
+                            for d in &deltas {
+                                if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
+                                    let _ = ttx.send(line);
+                                }
+                            }
+                            let hb = BookHeartbeat {
+                                kind: "heartbeat",
+                                book: bk.clone(),
+                                ts_ms: Utc::now().timestamp_millis(),
+                                cycles: cyc_num,
+                                offers: offers_len,
+                                cycle_ms,
+                                errors: errors_cnt,
+                            };
+                            if let Ok(line) = serde_json::to_string(&hb) {
+                                let _ = ttx.send(line);
+                            }
                         }
                         // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors (e.g. FanDuel without FANDUEL_PUBLIC_AK)
                         if !sweep_ok && cycle_ms < 50.0 {
@@ -726,13 +756,17 @@ async fn run_cloud_actor_daemon() {
                 let tr = tracker.clone();
                 let st = store.clone();
                 let hcfg = hub_cfg.clone();
+                let ttx = telemetry_tx.clone();
                 tokio::spawn(async move {
                     let mut pub_state = HubVenuePublisher::default();
                     loop {
                         let res = $call.await;
-                        let _ = tr.lock().unwrap().ingest(&res.offers);
+                        let deltas = tr.lock().unwrap().ingest(&res.offers);
                         let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
                         let bk = res.telemetry.book.clone();
+                        let offers_len = res.offers.len();
+                        let cycle_ms = res.telemetry.cycle_ms;
+                        let errors_cnt = res.telemetry.errors_count;
                         if let Some(ref cfg) = hcfg {
                             if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
                                 if cfg.is_allowed(&bk, &batch.bookmaker) {
@@ -742,11 +776,33 @@ async fn run_cloud_actor_daemon() {
                                 }
                             }
                         }
-                        {
+                        let cyc_num = {
                             let mut s = st.lock().unwrap();
-                            *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
+                            let entry = s.cycles_by_book.entry(bk.clone()).or_insert(0);
+                            *entry += 1;
+                            let n = *entry;
                             s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                            s.offers_by_book.insert(bk, res.offers);
+                            s.offers_by_book.insert(bk.clone(), res.offers);
+                            n
+                        };
+                        if ttx.receiver_count() > 0 {
+                            for d in &deltas {
+                                if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
+                                    let _ = ttx.send(line);
+                                }
+                            }
+                            let hb = BookHeartbeat {
+                                kind: "heartbeat",
+                                book: bk.clone(),
+                                ts_ms: Utc::now().timestamp_millis(),
+                                cycles: cyc_num,
+                                offers: offers_len,
+                                cycle_ms,
+                                errors: errors_cnt,
+                            };
+                            if let Ok(line) = serde_json::to_string(&hb) {
+                                let _ = ttx.send(line);
+                            }
                         }
                         tokio::time::sleep(Duration::from_secs($sleep_s)).await;
                     }
@@ -755,7 +811,7 @@ async fn run_cloud_actor_daemon() {
         }};
     }
 
-    spawn_actor!("fanduel", c, scrape_fanduel(&c, 0));
+    spawn_actor!("fanduel", c, scrape_fanduel(&c, fanduel_deep_events));
     spawn_actor!("matchbook", c, scrape_matchbook(&c));
     spawn_actor!("kalshi", c, scrape_kalshi(&c));
     spawn_actor!("polymarket", c, scrape_polymarket(&c));
@@ -836,5 +892,5 @@ async fn run_cloud_actor_daemon() {
         spawn_actor!(b.book_name, c, scrape_entain_cms(&c, &b));
     }
 
-    serve_explorer_http(port, started_at, current_rss_mib, tracker, store).await;
+    serve_explorer_http(port, started_at, current_rss_mib, tracker, store, telemetry_tx).await;
 }
