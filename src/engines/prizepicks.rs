@@ -210,6 +210,9 @@ pub async fn scrape_prizepicks(client: &Client, polite_pause_ms: u64) -> BookCyc
             Ok(resp) => {
                 errors += 1;
                 crate::engines::note_error("prizepicks", &format!("HTTP {}", resp.status().as_u16()));
+                if resp.status().as_u16() == 429 {
+                    break; // rate limited: the remaining leagues would only be refused too
+                }
             }
             Err(e) => {
                 errors += 1;

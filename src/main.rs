@@ -827,7 +827,8 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!("prophetx", c, scrape_prophetx(&c, 35));
     spawn_actor!("betopenly", c, scrape_betopenly(&c));
     spawn_actor!("bovada", c, scrape_bovada(&c));
-    spawn_actor!("smarkets", c, scrape_smarkets(&c));
+    // Back to back, Smarkets answered HTTP 429 on 11 of 30 cycles.
+    spawn_paced_actor!("smarkets", 30, c, scrape_smarkets(&c));
     spawn_actor!("underdog", c, scrape_underdog(&c));
     spawn_actor!("novig", c, scrape_novig(&c, 25));
     spawn_actor!("fliff", c, scrape_fliff(&c));
@@ -874,10 +875,13 @@ async fn run_cloud_actor_daemon() {
         let ttx = telemetry_tx.clone();
         let sp = spool.clone();
         tokio::spawn(async move {
+            let mut failed_streak = 0u32;
             loop {
                 let res = scrape_prizepicks(&c, 1000).await;
+                failed_streak = if res.telemetry.errors_count > 0 { failed_streak + 1 } else { 0 };
                 finish_book_cycle(res, &tr, &st, None, &ttx, sp.as_ref());
-                tokio::time::sleep(Duration::from_secs(35)).await;
+                let extra = if failed_streak > 0 { empty_backoff(failed_streak + 2) } else { Duration::ZERO };
+                tokio::time::sleep(Duration::from_secs(35) + extra).await;
             }
         });
     }
