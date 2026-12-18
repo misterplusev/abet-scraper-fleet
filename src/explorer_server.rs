@@ -8,7 +8,8 @@
 //!   - `GET /api/telemetry/stream`-> Zero-latency NDJSON live broadcast stream (delta ticks + book heartbeats)
 //!   - `GET /health`              -> Lightweight HF Space health check JSON
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,17 +18,91 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
+use crate::alloc_tune;
 use crate::delta::{DeltaTracker, SeriesQuery};
+use crate::delta_spool::DeltaSpool;
 use crate::engines::BookTelemetry;
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::matrix::reconcile_books;
 use crate::rosetta::CanonicalOffer;
 
+/// Frames skipped by `/api/telemetry/stream` subscribers that lagged the broadcast ring (live view only;
+/// the archive is fed by the lossless spool, not this bus).
+pub static STREAM_LAGGED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Rolling per-book cycle statistics (last <=30 cycles) + cumulative counters.
+#[derive(Default, Clone)]
+pub struct BookRollingStats {
+    /// (cycle end ms, deltas emitted by that cycle)
+    window: VecDeque<(i64, u64)>,
+    pub errors_total: u64,
+    pub deltas_total: u64,
+    pub zero_offer_cycles: u64,
+    pub error_cycles: u64,
+}
+
+impl BookRollingStats {
+    pub fn record(&mut self, end_ms: i64, deltas: u64, errors: u64, offers: usize) {
+        self.window.push_back((end_ms, deltas));
+        while self.window.len() > 30 {
+            self.window.pop_front();
+        }
+        self.errors_total += errors;
+        self.deltas_total += deltas;
+        if errors > 0 {
+            self.error_cycles += 1;
+        }
+        if offers == 0 {
+            self.zero_offer_cycles += 1;
+        }
+    }
+
+    fn span_ms(&self) -> Option<f64> {
+        let (first, last) = (self.window.front()?.0, self.window.back()?.0);
+        if self.window.len() < 2 || last <= first {
+            return None;
+        }
+        Some((last - first) as f64)
+    }
+
+    pub fn cycles_per_min(&self) -> f64 {
+        self.span_ms()
+            .map(|s| (((self.window.len() - 1) as f64) * 60_000.0 / s * 100.0).round() / 100.0)
+            .unwrap_or(0.0)
+    }
+
+    pub fn deltas_per_min(&self) -> f64 {
+        self.span_ms()
+            .map(|s| {
+                let d: u64 = self.window.iter().skip(1).map(|(_, d)| *d).sum();
+                ((d as f64) * 60_000.0 / s * 10.0).round() / 10.0
+            })
+            .unwrap_or(0.0)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cycles_per_min": self.cycles_per_min(),
+            "deltas_per_min": self.deltas_per_min(),
+            "deltas_total": self.deltas_total,
+            "errors_total": self.errors_total,
+            "error_cycles": self.error_cycles,
+            "zero_offer_cycles": self.zero_offer_cycles,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct LiveFleetStore {
-    pub offers_by_book: BTreeMap<String, Vec<CanonicalOffer>>,
+    /// Latest offers per book, shared (`Arc`) with the Hub publisher and `/api/snapshot`:
+    /// one copy in RAM instead of one per consumer.
+    pub offers_by_book: BTreeMap<String, Arc<Vec<CanonicalOffer>>>,
     pub telemetry_by_book: BTreeMap<String, BookTelemetry>,
     pub cycles_by_book: BTreeMap<String, u64>,
+    pub book_stats: BTreeMap<String, BookRollingStats>,
+    /// Secondary lanes (e.g. `fanduel:deep`) that feed the delta ledger but not `offers_by_book`.
+    pub lane_telemetry: BTreeMap<String, BookTelemetry>,
+    pub lane_stats: BTreeMap<String, BookRollingStats>,
 }
 
 fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
@@ -100,6 +175,7 @@ pub async fn serve_explorer_http(
     tracker: Arc<Mutex<DeltaTracker>>,
     store: Arc<Mutex<LiveFleetStore>>,
     telemetry_tx: broadcast::Sender<String>,
+    spool: Option<DeltaSpool>,
 ) {
     let index_html = Arc::new(render_explorer_html(None, true).into_bytes());
     let Ok(listener) = TcpListener::bind(("0.0.0.0", port)).await else {
@@ -115,6 +191,7 @@ pub async fn serve_explorer_http(
         let st = store.clone();
         let html = index_html.clone();
         let tx = telemetry_tx.clone();
+        let sp = spool.clone();
         let up_s = started_at.elapsed().as_secs();
 
         tokio::spawn(async move {
@@ -143,7 +220,10 @@ pub async fn serve_explorer_http(
                                 break;
                             }
                         }
-                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                            STREAM_LAGGED_FRAMES.fetch_add(n, Ordering::Relaxed);
+                            continue;
+                        }
                         Ok(Err(broadcast::error::RecvError::Closed)) => break,
                         Err(_) => {
                             let ping = format!(
@@ -235,7 +315,24 @@ pub async fn serve_explorer_http(
                     };
                     http_response("200 OK", "application/json", body.as_bytes())
                 }
+                "/api/deltas/spool" => {
+                    let body = match sp.as_ref() {
+                        Some(spool) => {
+                            let (emitted, by_book) = {
+                                let t = tr.lock().unwrap();
+                                (t.total_deltas_emitted, t.deltas_by_book.clone())
+                            };
+                            let mut v = spool.status_json();
+                            v["total_deltas_emitted"] = serde_json::json!(emitted);
+                            v["deltas_by_book"] = serde_json::json!(by_book);
+                            v.to_string()
+                        }
+                        None => serde_json::json!({ "enabled": false, "reason": "ABET_DELTA_SPOOL_DIR unset" }).to_string(),
+                    };
+                    http_response("200 OK", "application/json", body.as_bytes())
+                }
                 "/api/snapshot" => {
+                    // Arc clones only: the offers themselves are not copied.
                     let (offers_clone, telem_vec) = {
                         let s = st.lock().unwrap();
                         (
@@ -274,8 +371,10 @@ pub async fn serve_explorer_http(
                     let body = {
                         let t = tr.lock().unwrap();
                         let s = st.lock().unwrap();
+                        let empty = crate::explorer_server::BookRollingStats::default();
                         let mut books_json = BTreeMap::new();
                         for (bk, tel) in &s.telemetry_by_book {
+                            let rs = s.book_stats.get(bk).unwrap_or(&empty);
                             books_json.insert(
                                 bk.clone(),
                                 serde_json::json!({
@@ -285,19 +384,44 @@ pub async fn serve_explorer_http(
                                     "limits": tel.offers_with_limit_usd,
                                     "errors": tel.errors_count,
                                     "heartbeat_ms": t.last_heartbeat_ms_by_book.get(bk).copied().unwrap_or(0),
+                                    "cycles_per_min": rs.cycles_per_min(),
+                                    "deltas_per_min": rs.deltas_per_min(),
+                                    "deltas_total": t.deltas_by_book.get(bk).copied().unwrap_or(0),
+                                    "errors_total": rs.errors_total,
+                                    "error_cycles": rs.error_cycles,
+                                    "zero_offer_cycles": rs.zero_offer_cycles,
                                 }),
                             );
                         }
+                        let mut lanes_json = BTreeMap::new();
+                        for (lane, tel) in &s.lane_telemetry {
+                            let mut v = s.lane_stats.get(lane).unwrap_or(&empty).to_json();
+                            v["last_ms"] = serde_json::json!(tel.cycle_ms);
+                            v["offers"] = serde_json::json!(tel.total_offers);
+                            v["errors"] = serde_json::json!(tel.errors_count);
+                            v["http_requests"] = serde_json::json!(tel.http_requests);
+                            lanes_json.insert(lane.clone(), v);
+                        }
+                        let store_offers: usize = s.offers_by_book.values().map(|v| v.len()).sum();
+                        let mut mem = alloc_tune::container_memory_json();
+                        mem["rust_rss_mib"] = serde_json::json!(rss_fn());
+                        mem["store_offers"] = serde_json::json!(store_offers);
+                        mem["ledger_events"] = serde_json::json!(t.events_len());
                         serde_json::json!({
                             "status": "ok",
                             "service": "abet-scraper-fleet",
                             "uptime_sec": up_s,
                             "rss_mib": rss_fn(),
+                            "memory": mem,
                             "books_active": s.telemetry_by_book.len(),
                             "total_deltas_emitted": t.total_deltas_emitted,
                             "total_contracts_tracked": t.series_by_key.len(),
                             "total_ticks_stored": t.total_stored_ticks(),
+                            "stale_out_of_order_skipped": t.stale_out_of_order_skipped,
                             "limit_raise_steam_signals": t.total_limit_raise_steam_signals,
+                            "stream_lagged_frames": STREAM_LAGGED_FRAMES.load(Ordering::Relaxed),
+                            "delta_spool": sp.as_ref().map(|x| x.status_json()).unwrap_or_else(|| serde_json::json!({"enabled": false})),
+                            "lanes": lanes_json,
                             "books": books_json,
                         })
                         .to_string()

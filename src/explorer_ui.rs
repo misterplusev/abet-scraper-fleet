@@ -144,7 +144,7 @@ fn build_row_from_quotes(
 
 /// Build a compact, stratified snapshot (all top married offers + liquidity + props + DFS samples)
 /// so the browser stays 60fps instant even with 160,000+ live offers across 28 books.
-pub fn build_explorer_snapshot(
+pub fn build_explorer_snapshot<V: AsRef<Vec<CanonicalOffer>>>(
     generated_at: String,
     runtime: String,
     mode: String,
@@ -152,7 +152,7 @@ pub fn build_explorer_snapshot(
     total_wall_ms: f64,
     telemetry: Vec<BookTelemetry>,
     rec: &ReconcileReport,
-    offers_by_book: &BTreeMap<String, Vec<CanonicalOffer>>,
+    offers_by_book: &BTreeMap<String, V>,
     total_deltas_emitted: usize,
     total_steam_signals: usize,
     recent_steam: Vec<PriceDelta>,
@@ -215,7 +215,7 @@ pub fn build_explorer_snapshot(
     let mut prop_samples: Vec<&CanonicalOffer> = Vec::new();
     let mut dfs_samples: Vec<&CanonicalOffer> = Vec::new();
     for offs in offers_by_book.values() {
-        for o in offs {
+        for o in offs.as_ref() {
             if o.limit_usd.unwrap_or(0.0) >= 25.0 && lim_samples.len() < 1500 {
                 lim_samples.push(o);
             }
@@ -859,7 +859,7 @@ mod tests {
         assert!(row.has_limit);
         assert!(row.edge_vs_med_bps >= 0);
 
-        let empty_books = BTreeMap::new();
+        let empty_books: BTreeMap<String, Vec<CanonicalOffer>> = BTreeMap::new();
         let rec = reconcile_books(&empty_books);
         let snap = build_explorer_snapshot(
             "2026-12-15T20:00:00Z".into(),

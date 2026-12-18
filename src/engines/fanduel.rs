@@ -1,7 +1,8 @@
 //! Book #1 Modular Async HTTP/2 Rust Engine: FanDuel (ALL 14 Sports + Dynamic ALL-TAB Deep Crawl).
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
@@ -15,6 +16,54 @@ use crate::rosetta::{
 };
 
 const FD_DEFAULT_STATE: &str = "az";
+
+/// Board-lane matchups (priority, sport, event id) from the latest Tier-0 cycle, so the deep lane does not
+/// re-fetch all board pages (which doubled the request burst on the same host).
+static FD_BOARD_MATCHUPS: Mutex<(i64, Vec<(u8, String, String)>)> = Mutex::new((0, Vec::new()));
+const FD_BOARD_MATCHUPS_MAX_AGE_MS: i64 = 60_000;
+
+/// Per-host pacing for the deep lane only (Tier-0 never waits on it). `FANDUEL_DEEP_HOST_PERMITS`, default 8.
+fn fd_deep_sem() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::env::var("FANDUEL_DEEP_HOST_PERMITS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(8);
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+/// Deep-lane GET + JSON parse under the per-host semaphore, with exactly one retry after 400 ms
+/// (non-2xx, transport or parse failure). Returns (body bytes, json, attempts).
+async fn fd_deep_json(client: &Client, url: &str) -> Result<(usize, Value, usize), String> {
+    let mut last_err = String::from("not attempted");
+    for attempt in 0..2usize {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let _permit = fd_deep_sem().acquire().await.map_err(|e| e.to_string())?;
+        match client.get(url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    last_err = format!("http {status}");
+                    continue;
+                }
+                match resp.bytes().await {
+                    Ok(b) => match serde_json::from_slice::<Value>(&b) {
+                        Ok(v) => return Ok((b.len(), v, attempt + 1)),
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
 
 fn resolve_fd_base() -> String {
     let st = std::env::var("FANDUEL_STATE")
@@ -289,6 +338,20 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
             (*sp).to_string(),
         ));
     }
+    // Deep lane with a fresh board-lane matchup list: skip the Tier-0 pages entirely.
+    let cached_matchups: Option<Vec<(u8, String, String)>> = if max_deep_events > 0 {
+        let g = FD_BOARD_MATCHUPS.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.1.is_empty() && observed_ms - g.0 <= FD_BOARD_MATCHUPS_MAX_AGE_MS {
+            Some(g.1.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if cached_matchups.is_some() {
+        fd_pages.clear();
+    }
     let sport_results: Vec<_> = stream::iter(fd_pages)
         .map(|(url, sp)| {
             let client = client.clone();
@@ -366,7 +429,14 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
         }
     }
 
+    if let Some(cached) = cached_matchups {
+        matchups = cached;
+    }
     matchups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    if max_deep_events == 0 && errors == 0 && !matchups.is_empty() {
+        let mut g = FD_BOARD_MATCHUPS.lock().unwrap_or_else(|e| e.into_inner());
+        *g = (observed_ms, matchups.clone());
+    }
     let mut seen_eids: HashSet<String> = HashSet::new();
     let deep_targets: Vec<(String, String)> = matchups
         .into_iter()
@@ -386,11 +456,10 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                         "eventId={eid}&_ak={ak}&useCombinedTouchdownsVirtualMarket=true&useQuickBets=true&useQuickBetsMLB=true"
                     );
                     let base_url = format!("{base_host}/event-page?{base_qs}");
-                    let resp = client.get(&base_url).send().await?;
-                    let b0 = resp.bytes().await?;
-                    let mut rb = b0.len();
-                    let mut reqs = 1usize;
-                    let v0: Value = serde_json::from_slice(&b0)?;
+                    let (b0_len, v0, tries0) = fd_deep_json(&client, &base_url).await?;
+                    let mut rb = b0_len;
+                    let mut reqs = tries0;
+                    let mut tab_errors = 0usize;
                     let mut offs = parse_attachments(v0.get("attachments").unwrap_or(&Value::Null), &sp, observed_ms);
 
                     let mut slugs: Vec<String> = Vec::new();
@@ -414,24 +483,33 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                             let host = base_host.clone();
                             async move {
                                 let u = format!("{host}/event-page?{bq}&tab={sl}");
-                                let r = client.get(&u).send().await.ok()?;
-                                let bs = r.bytes().await.ok()?;
-                                let len = bs.len();
-                                let val: Value = serde_json::from_slice(&bs).ok()?;
-                                let tab_offs = parse_attachments(val.get("attachments").unwrap_or(&Value::Null), &sp, observed_ms);
-                                Some((len, tab_offs))
+                                match fd_deep_json(&client, &u).await {
+                                    Ok((len, val, tries)) => {
+                                        let tab_offs = parse_attachments(val.get("attachments").unwrap_or(&Value::Null), &sp, observed_ms);
+                                        Ok((len, tab_offs, tries))
+                                    }
+                                    Err(_) => Err(()),
+                                }
                             }
                         })
                         .buffer_unordered(10)
                         .collect()
                         .await;
 
-                    for item in tab_futs.into_iter().flatten() {
-                        reqs += 1;
-                        rb += item.0;
-                        offs.extend(item.1);
+                    for item in tab_futs {
+                        match item {
+                            Ok((len, tab_offs, tries)) => {
+                                reqs += tries;
+                                rb += len;
+                                offs.extend(tab_offs);
+                            }
+                            Err(()) => {
+                                reqs += 2;
+                                tab_errors += 1;
+                            }
+                        }
                     }
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((offs, rb, reqs))
+                    Ok::<_, String>((offs, rb, reqs, tab_errors))
                 }
             })
             .buffer_unordered(8)
@@ -440,9 +518,10 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
 
         for r in deep_results {
             match r {
-                Ok((offs, rb, reqs)) => {
+                Ok((offs, rb, reqs, tab_errs)) => {
                     http_reqs += reqs;
                     raw_bytes += rb;
+                    errors += tab_errs;
                     for o in offs {
                         all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
                     }
