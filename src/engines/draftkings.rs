@@ -644,9 +644,9 @@ pub async fn scrape_draftkings_board(_client: &Client) -> BookCycleResult {
     let t0 = Instant::now();
     let observed_ms = Utc::now().timestamp_millis();
     let results: Vec<(usize, Result<(Value, usize), DkErr>)> =
-        stream::iter(DK_LEAGUES.iter().enumerate())
-            .map(|(idx, lg)| async move {
-                let url = format!("{DK_BASE}/leagues/{}", lg.id);
+        stream::iter(0..DK_LEAGUES.len())
+            .map(|idx| async move {
+                let url = format!("{DK_BASE}/leagues/{}", DK_LEAGUES[idx].id);
                 (idx, dk_get_json(&url).await)
             })
             .buffer_unordered(8)
@@ -735,9 +735,9 @@ pub async fn scrape_draftkings_deep(_client: &Client, max_events: usize) -> Book
     let cap = max_events.clamp(1, 8);
 
     let root_results: Vec<(usize, Result<(Value, usize), DkErr>)> =
-        stream::iter(DK_LEAGUES.iter().enumerate())
-            .map(|(idx, lg)| async move {
-                let url = format!("{DK_BASE}/leagues/{}", lg.id);
+        stream::iter(0..DK_LEAGUES.len())
+            .map(|idx| async move {
+                let url = format!("{DK_BASE}/leagues/{}", DK_LEAGUES[idx].id);
                 (idx, dk_get_json(&url).await)
             })
             .buffer_unordered(8)
