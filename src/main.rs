@@ -682,7 +682,29 @@ async fn run_cloud_actor_daemon() {
     let fanduel_deep_events: usize = std::env::var("FANDUEL_DEEP_EVENTS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(24);
+        .unwrap_or(14);
+
+    // Non-blocking per-book Hub publisher helper: Space #1 Hub WAL-ACK HTTP pushes NEVER
+    // stall a fast scraper actor or its live WebSocket telemetry stream!
+    let spawn_hub_pusher = |client: reqwest::Client, cfg: Arc<HubPushConfig>| -> tokio::sync::watch::Sender<Option<(String, Vec<rosetta::CanonicalOffer>, bool)>> {
+        let (tx, mut rx) = tokio::sync::watch::channel::<Option<(String, Vec<rosetta::CanonicalOffer>, bool)>>(None);
+        tokio::spawn(async move {
+            let mut pub_state = HubVenuePublisher::default();
+            while rx.changed().await.is_ok() {
+                let latest = rx.borrow_and_update().clone();
+                if let Some((bk, offers, sweep_ok)) = latest {
+                    if let Some(batch) = pub_state.prepare_batch(&bk, &offers, sweep_ok) {
+                        if cfg.is_allowed(&bk, &batch.bookmaker) {
+                            if send_hub_batch_with_ack(&client, &cfg, &batch).await.is_ok() {
+                                pub_state.commit_ack(batch);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    };
 
     macro_rules! spawn_actor {
         ($slug:expr, $c_ident:ident, $call:expr) => {{
@@ -690,10 +712,9 @@ async fn run_cloud_actor_daemon() {
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
-                let hcfg = hub_cfg.clone();
+                let hub_tx = hub_cfg.as_ref().map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
                 let ttx = telemetry_tx.clone();
                 tokio::spawn(async move {
-                    let mut pub_state = HubVenuePublisher::default();
                     loop {
                         let res = $call.await;
                         let deltas = tr.lock().unwrap().ingest(&res.offers);
@@ -702,14 +723,8 @@ async fn run_cloud_actor_daemon() {
                         let offers_len = res.offers.len();
                         let cycle_ms = res.telemetry.cycle_ms;
                         let errors_cnt = res.telemetry.errors_count;
-                        if let Some(ref cfg) = hcfg {
-                            if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
-                                if cfg.is_allowed(&bk, &batch.bookmaker) {
-                                    if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
-                                        pub_state.commit_ack(batch);
-                                    }
-                                }
-                            }
+                        if let Some(ref tx) = hub_tx {
+                            let _ = tx.send(Some((bk.clone(), res.offers.clone(), sweep_ok)));
                         }
                         let cyc_num = {
                             let mut s = st.lock().unwrap();
@@ -739,9 +754,11 @@ async fn run_cloud_actor_daemon() {
                                 let _ = ttx.send(line);
                             }
                         }
-                        // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors (e.g. FanDuel without FANDUEL_PUBLIC_AK)
+                        // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors
                         if !sweep_ok && cycle_ms < 50.0 {
                             tokio::time::sleep(Duration::from_secs(60)).await;
+                        } else if cycle_ms < 750.0 {
+                            tokio::time::sleep(Duration::from_millis(750)).await;
                         }
                     }
                 });
@@ -755,10 +772,9 @@ async fn run_cloud_actor_daemon() {
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
-                let hcfg = hub_cfg.clone();
+                let hub_tx = hub_cfg.as_ref().map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
                 let ttx = telemetry_tx.clone();
                 tokio::spawn(async move {
-                    let mut pub_state = HubVenuePublisher::default();
                     loop {
                         let res = $call.await;
                         let deltas = tr.lock().unwrap().ingest(&res.offers);
@@ -767,14 +783,8 @@ async fn run_cloud_actor_daemon() {
                         let offers_len = res.offers.len();
                         let cycle_ms = res.telemetry.cycle_ms;
                         let errors_cnt = res.telemetry.errors_count;
-                        if let Some(ref cfg) = hcfg {
-                            if let Some(batch) = pub_state.prepare_batch(&bk, &res.offers, sweep_ok) {
-                                if cfg.is_allowed(&bk, &batch.bookmaker) {
-                                    if send_hub_batch_with_ack(&$c_ident, cfg, &batch).await.is_ok() {
-                                        pub_state.commit_ack(batch);
-                                    }
-                                }
-                            }
+                        if let Some(ref tx) = hub_tx {
+                            let _ = tx.send(Some((bk.clone(), res.offers.clone(), sweep_ok)));
                         }
                         let cyc_num = {
                             let mut s = st.lock().unwrap();

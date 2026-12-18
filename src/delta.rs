@@ -135,6 +135,10 @@ pub struct StreamTickFrame {
     pub selection_raw: String,
     pub subject: String,
     pub handicap: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_decimal: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_american: Option<i32>,
     pub tick: StoredTick,
 }
 
@@ -515,6 +519,15 @@ impl DeltaTracker {
 }
 
 pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
+    let prev_am = d.prev_decimal.and_then(|dec| {
+        if dec >= 2.0 {
+            Some(((dec - 1.0) * 100.0).round() as i32)
+        } else if dec > 1.0001 {
+            Some((-100.0 / (dec - 1.0)).round() as i32)
+        } else {
+            None
+        }
+    });
     StreamTickFrame {
         kind: "tick",
         book: d.book.clone(),
@@ -528,6 +541,8 @@ pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
         selection_raw: d.selection_raw.clone(),
         subject: d.subject.clone(),
         handicap: d.handicap,
+        prev_decimal: d.prev_decimal,
+        prev_american: prev_am,
         tick: StoredTick {
             t: d.observed_at_ms,
             a: d.new_american,
