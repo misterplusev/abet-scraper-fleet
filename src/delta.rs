@@ -282,7 +282,7 @@ impl DeltaTracker {
     }
 
     pub fn ingest(&mut self, offers: &[CanonicalOffer]) -> Vec<PriceDelta> {
-        self.ingest_with_opens(offers).0
+        self.ingest_inner(offers, false).0
     }
 
     /// Ingests offers and returns `(changed_deltas, initial_opens)`.
@@ -290,6 +290,10 @@ impl DeltaTracker {
     /// - `initial_opens`: first-seen opening prices (persisted to Parquet spool ONLY so even static props
     ///   retain their true opening timestamp across restarts, without flooding the live WS tape).
     pub fn ingest_with_opens(&mut self, offers: &[CanonicalOffer]) -> (Vec<PriceDelta>, Vec<PriceDelta>) {
+        self.ingest_inner(offers, true)
+    }
+
+    fn ingest_inner(&mut self, offers: &[CanonicalOffer], emit_opens: bool) -> (Vec<PriceDelta>, Vec<PriceDelta>) {
         let mut changed: Vec<PriceDelta> = Vec::new();
         let mut opens: Vec<PriceDelta> = Vec::new();
         let mut latest_ms: i64 = 0;
@@ -428,31 +432,33 @@ impl DeltaTracker {
                         ticks,
                     },
                 );
-                self.next_seq += 1;
-                opens.push(PriceDelta {
-                    seq: self.next_seq,
-                    book: o.book.clone(),
-                    sport: o.sport.clone(),
-                    league: o.league.clone(),
-                    event_id: o.event_id_raw.clone(),
-                    event_name: o.event_name.clone(),
-                    market_id: o.market_id_raw.clone(),
-                    market_family: o.canonical_market_family.clone(),
-                    period: o.period.clone(),
-                    selection_id: o.selection_id_raw.clone(),
-                    selection_raw: o.selection_raw.clone(),
-                    subject: o.subject.clone(),
-                    predicate: o.canonical_predicate.clone(),
-                    handicap: o.handicap,
-                    canonical_offer_key: o.canonical_offer_key(),
-                    prev_decimal: None,
-                    new_decimal: o.price_decimal,
-                    new_american: o.price_american,
-                    prev_limit_usd: None,
-                    new_limit_usd: o.limit_usd,
-                    limit_raised_odds_shortened: false,
-                    observed_at_ms: o.observed_at_ms,
-                });
+                if emit_opens {
+                    self.next_seq += 1;
+                    opens.push(PriceDelta {
+                        seq: self.next_seq,
+                        book: o.book.clone(),
+                        sport: o.sport.clone(),
+                        league: o.league.clone(),
+                        event_id: o.event_id_raw.clone(),
+                        event_name: o.event_name.clone(),
+                        market_id: o.market_id_raw.clone(),
+                        market_family: o.canonical_market_family.clone(),
+                        period: o.period.clone(),
+                        selection_id: o.selection_id_raw.clone(),
+                        selection_raw: o.selection_raw.clone(),
+                        subject: o.subject.clone(),
+                        predicate: o.canonical_predicate.clone(),
+                        handicap: o.handicap,
+                        canonical_offer_key: o.canonical_offer_key(),
+                        prev_decimal: None,
+                        new_decimal: o.price_decimal,
+                        new_american: o.price_american,
+                        prev_limit_usd: None,
+                        new_limit_usd: o.limit_usd,
+                        limit_raised_odds_shortened: false,
+                        observed_at_ms: o.observed_at_ms,
+                    });
+                }
             }
         }
 
@@ -749,5 +755,33 @@ mod tests {
         let frame = delta_to_stream_frame(&d2[0]);
         assert_eq!(frame.seq, 2);
         assert_eq!(frame.league, "NFL");
+    }
+
+    #[test]
+    fn ingest_with_opens_and_betrivers_skin_lookup() {
+        let mut tr = DeltaTracker::default();
+        let mut o = sample_offer(1.12, None, 1_000);
+        o.book = "betrivers_az".to_string();
+        let (d0, opens0) = tr.ingest_with_opens(&[o.clone()]);
+        assert!(d0.is_empty());
+        assert_eq!(opens0.len(), 1);
+        assert_eq!(opens0[0].seq, 1);
+        assert!(opens0[0].prev_decimal.is_none());
+        let mut o2 = o.clone();
+        o2.price_decimal = 1.11;
+        o2.observed_at_ms = 2_000;
+        let (d1, opens1) = tr.ingest_with_opens(&[o2]);
+        assert!(opens1.is_empty());
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].seq, 2);
+        let found = tr.query_series(&SeriesQuery {
+            book: Some("betrivers".to_string()),
+            market_id: Some("m1".to_string()),
+            selection_id: Some("sel_a".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].book, "betrivers_az");
+        assert_eq!(found[0].ticks.len(), 2);
     }
 }
