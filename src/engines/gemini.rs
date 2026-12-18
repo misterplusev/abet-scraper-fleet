@@ -12,7 +12,7 @@ use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_error, note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, decimal_to_american, json_id_str, norm_sport, norm_team, norm_text,
     CanonicalOffer,
@@ -194,8 +194,14 @@ pub async fn scrape_gemini(client: &Client) -> BookCycleResult {
                 Vec::new()
             }
         },
-        _ => {
+        Ok(resp) => {
             errors += 1;
+            note_error("gemini_predictions", &format!("HTTP {}", resp.status().as_u16()));
+            Vec::new()
+        }
+        Err(e) => {
+            errors += 1;
+            note_fetch_error("gemini_predictions", &e);
             Vec::new()
         }
     };

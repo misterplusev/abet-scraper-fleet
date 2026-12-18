@@ -94,6 +94,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_book_that_returns_nothing_is_asked_less_and_less_often() {
+        let s: Vec<u64> = [1, 2, 3, 6, 7, 50].iter().map(|n| empty_backoff(*n).as_secs()).collect();
+        assert_eq!(s, vec![5, 10, 20, 160, 300, 300]);
+    }
+
+    #[test]
     fn test_engine_selection_identity_registry_covers_all_29_engines() {
         assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 29);
         assert_eq!(
@@ -199,6 +205,31 @@ pub fn note_error(book: &str, msg: &str) {
 
 pub fn last_errors() -> std::collections::BTreeMap<String, (i64, String)> {
     LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// `note_error` for a failed fetch: the HTTP status or the root cause, never the URL.
+pub fn note_fetch_error(book: &str, e: &(dyn std::error::Error + Send + Sync + 'static)) {
+    let msg = match e.downcast_ref::<reqwest::Error>() {
+        Some(r) => match r.status() {
+            Some(s) => format!("HTTP {}", s.as_u16()),
+            None => {
+                let mut msg = String::from("request failed");
+                let mut src = std::error::Error::source(r);
+                while let Some(inner) = src {
+                    msg = inner.to_string();
+                    src = inner.source();
+                }
+                if r.is_timeout() { format!("timeout ({msg})") } else { msg }
+            }
+        },
+        None => e.to_string(),
+    };
+    note_error(book, &msg);
+}
+
+/// Pause before asking again after `streak` cycles in a row without a single offer: 5 s doubling to 5 min.
+pub fn empty_backoff(streak: u32) -> Duration {
+    Duration::from_secs((5u64 << streak.saturating_sub(1).min(6)).min(300))
 }
 
 /// Transport error text without the URL, down to its root cause ("connection reset", "GOAWAY", ...).

@@ -344,7 +344,14 @@ pub async fn scrape_betconstruct_site(client: &Client, site: &BetConstructSite) 
                     }
                     Err(_) => errors += 1,
                 },
-                _ => errors += 1,
+                Ok(resp) => {
+                    errors += 1;
+                    crate::engines::note_error(site.book_name, &format!("{sport_alias}: HTTP {}", resp.status().as_u16()));
+                }
+                Err(e) => {
+                    errors += 1;
+                    crate::engines::note_fetch_error(site.book_name, &e);
+                }
             }
         }
     }

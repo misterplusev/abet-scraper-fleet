@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
     norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -154,7 +154,7 @@ pub async fn scrape_betopenly(client: &Client) -> BookCycleResult {
     let futs = BO_URLS.iter().map(|&u| {
         let c = client.clone();
         async move {
-            let resp = c.get(u).send().await?;
+            let resp = c.get(u).send().await?.error_for_status()?;
             let bs = resp.bytes().await?;
             let len = bs.len();
             let items: Vec<Value> = serde_json::from_slice(&bs)?;
@@ -171,7 +171,10 @@ pub async fn scrape_betopenly(client: &Client) -> BookCycleResult {
                     all_offers.insert(o.market_id_raw.clone(), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("betopenly", &*e);
+            }
         }
     }
 

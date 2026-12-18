@@ -12,7 +12,7 @@ use reqwest::Client;
 use serde_json::Value;
 
 use crate::engines::betonline::parse_game_offering;
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::CanonicalOffer;
 
 const LOWVIG_BY_LEAGUE_URL: &str = "https://api-offering.lowvig.ag/api/offering/Sports/offering-by-league";
@@ -93,7 +93,10 @@ pub async fn scrape_lowvig(client: &Client) -> BookCycleResult {
                     all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_id_raw), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("lowvig", &*e);
+            }
         }
     }
 
