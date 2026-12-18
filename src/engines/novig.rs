@@ -102,6 +102,7 @@ async fn fetch_catalog_pages(
                 .await
             {
                 Ok(resp) if resp.status().as_u16() == 429 => {
+                    crate::engines::note_error("novig", "HTTP 429");
                     tokio::time::sleep(Duration::from_millis(1200 * (attempt + 1))).await;
                     continue;
                 }

@@ -15,7 +15,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, norm_sport, norm_team,
     norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -307,7 +307,10 @@ pub async fn scrape_altenar_brand(client: &Client, brand: &AltenarBrand) -> Book
                     all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error(brand.book_name, &*e);
+            }
         }
     }
 

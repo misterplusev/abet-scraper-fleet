@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_error, note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
     norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -152,7 +152,12 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
     let mut http_reqs: usize = 0;
     let mut errors: usize = 0;
 
-    if let Ok(resp) = client.get(format!("{MB_BASE}/navigation")).send().await {
+    let nav = client.get(format!("{MB_BASE}/navigation")).send().await.and_then(|r| r.error_for_status());
+    if let Err(e) = &nav {
+        errors += 1;
+        note_fetch_error("matchbook", e);
+    }
+    if let Ok(resp) = nav {
         http_reqs += 1;
         if let Ok(bs) = resp.bytes().await {
             raw_bytes += bs.len();
@@ -173,8 +178,6 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
                 }
             }
         }
-    } else {
-        errors += 1;
     }
 
     let sport_results: Vec<_> = stream::iter(sports)
@@ -185,10 +188,11 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
                 let url0 = format!(
                     "{MB_BASE}/events?sport-ids={sid}&per-page={per_page}&offset=0&states=open&exchange-type=back-lay&odds-type=DECIMAL&currency=USD&include-event-participants=true"
                 );
-                let resp0 = client.get(&url0).send().await?;
+                let resp0 = client.get(&url0).send().await?.error_for_status()?;
                 let bs0 = resp0.bytes().await?;
                 let mut rb = bs0.len();
                 let mut reqs = 1usize;
+                let mut failed_pages = 0usize;
                 let val0: Value = serde_json::from_slice(&bs0)?;
                 let up_total = val0.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let mut evs_all = val0.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -203,7 +207,7 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
                                 let url = format!(
                                     "{MB_BASE}/events?sport-ids={sid}&per-page={per_page}&offset={off}&states=open&exchange-type=back-lay&odds-type=DECIMAL&currency=USD&include-event-participants=true"
                                 );
-                                let r = client.get(&url).send().await.ok()?;
+                                let r = client.get(&url).send().await.ok()?.error_for_status().ok()?;
                                 let bs = r.bytes().await.ok()?;
                                 let len = bs.len();
                                 let v: Value = serde_json::from_slice(&bs).ok()?;
@@ -214,15 +218,20 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
                         .buffer_unordered(8)
                         .collect()
                         .await;
-                    for item in extra.into_iter().flatten() {
+                    for item in extra {
                         reqs += 1;
+                        // A missing page must count: otherwise the sweep looks complete and its prices get withdrawn.
+                        let Some(item) = item else {
+                            failed_pages += 1;
+                            continue;
+                        };
                         rb += item.0;
                         evs_all.extend(item.1);
                     }
                 }
 
                 let offs = parse_events(&evs_all, &sname, observed_ms);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sname, up_total, evs_all.len(), offs, rb, reqs))
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sname, up_total, evs_all.len(), offs, rb, reqs, failed_pages))
             }
         })
         .buffer_unordered(24)
@@ -236,7 +245,11 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
 
     for r in sport_results {
         match r {
-            Ok((_sname, up_tot, cap_tot, offs, rb, reqs)) => {
+            Ok((sname, up_tot, cap_tot, offs, rb, reqs, failed_pages)) => {
+                if failed_pages > 0 {
+                    errors += failed_pages;
+                    note_error("matchbook", &format!("{sname}: {failed_pages} result pages failed"));
+                }
                 http_reqs += reqs;
                 raw_bytes += rb;
                 up_events_sum += up_tot;
@@ -248,7 +261,10 @@ pub async fn scrape_matchbook(client: &Client) -> BookCycleResult {
                     all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("matchbook", &*e);
+            }
         }
     }
 

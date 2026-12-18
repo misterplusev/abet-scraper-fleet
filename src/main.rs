@@ -55,7 +55,7 @@ use crate::engines::{
     prophetx::scrape_prophetx,
     smarkets::scrape_smarkets,
     underdog::scrape_underdog,
-    BookCycleResult, BookTelemetry,
+    empty_backoff, BookCycleResult, BookTelemetry,
 };
 use crate::matrix::reconcile_books;
 use crate::rosetta::CanonicalOffer;
@@ -754,14 +754,15 @@ async fn run_cloud_actor_daemon() {
                 let ttx = telemetry_tx.clone();
                 let sp = spool.clone();
                 tokio::spawn(async move {
+                    let mut empty_streak = 0u32;
                     loop {
                         let res = $call.await;
                         let cycle_ms = res.telemetry.cycle_ms;
-                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+                        empty_streak = if res.offers.is_empty() { empty_streak + 1 } else { 0 };
                         finish_book_cycle(res, &tr, &st, hub_tx.as_ref(), &ttx, sp.as_ref());
-                        // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors
-                        if !sweep_ok && cycle_ms < 50.0 {
-                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        // Refused, rate limited, switched off or no markets: ask less and less often.
+                        if empty_streak > 0 {
+                            tokio::time::sleep(empty_backoff(empty_streak)).await;
                         } else if cycle_ms < 750.0 {
                             tokio::time::sleep(Duration::from_millis(750)).await;
                         }
@@ -833,7 +834,8 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!("betr_au", c, scrape_betr_au(&c));
     spawn_actor!("gemini_predictions", c, scrape_gemini(&c));
     spawn_actor!("manifold", c, scrape_manifold(&c));
-    spawn_actor!("predictit", c, scrape_predictit(&c));
+    // PredictIt refreshes this file once a minute; asking every 2 s only got us refused (517 of 591 cycles).
+    spawn_paced_actor!("predictit", 60, c, scrape_predictit(&c));
     spawn_actor!("lowvig", c, scrape_lowvig(&c));
     spawn_actor!("bookmaker", c, scrape_bookmaker(&c));
     spawn_actor!("betway", c, scrape_betway(&c));

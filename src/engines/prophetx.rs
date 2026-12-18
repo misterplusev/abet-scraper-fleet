@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, json_id_str, norm_sport, norm_team, norm_text,
     parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -166,7 +166,12 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
 
     for kind in ["live", "upcoming"] {
         let url = format!("{PX_BASE}/v1/events?limit=100&type={kind}");
-        if let Ok(resp) = client.get(&url).send().await {
+        let listed = client.get(&url).send().await.and_then(|r| r.error_for_status());
+        if let Err(e) = &listed {
+            errors += 1;
+            note_fetch_error("prophetx", e);
+        }
+        if let Ok(resp) = listed {
             http_reqs += 1;
             if let Ok(bs) = resp.bytes().await {
                 raw_bytes += bs.len();
@@ -176,8 +181,6 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
                     }
                 }
             }
-        } else {
-            errors += 1;
         }
     }
 
@@ -201,7 +204,7 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
             async move {
                 let eid = json_id_str(ev.get("event_id").or_else(|| ev.get("id")));
                 let url = format!("{PX_BASE}/v2/events/{eid}/markets");
-                let resp = client.get(&url).send().await?;
+                let resp = client.get(&url).send().await?.error_for_status()?;
                 let bs = resp.bytes().await?;
                 let len = bs.len();
                 let mkts: Value = serde_json::from_slice(&bs)?;
@@ -223,7 +226,10 @@ pub async fn scrape_prophetx(client: &Client, max_events: usize) -> BookCycleRes
                     all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("prophetx", &*e);
+            }
         }
     }
 

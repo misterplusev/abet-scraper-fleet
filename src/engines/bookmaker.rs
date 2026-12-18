@@ -11,7 +11,7 @@ use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, norm_sport, norm_team, parse_discrete_predicate, CanonicalOffer,
 };
@@ -346,7 +346,10 @@ pub async fn scrape_bookmaker(client: &Client) -> BookCycleResult {
                     all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_id_raw), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("bookmaker", &*e);
+            }
         }
     }
 

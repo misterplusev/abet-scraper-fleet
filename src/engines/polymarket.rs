@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_error, note_fetch_error, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
     norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -230,7 +230,7 @@ pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
         .map(|u| {
             let client = client.clone();
             async move {
-                let resp = client.get(&u).send().await?;
+                let resp = client.get(&u).send().await?.error_for_status()?;
                 let bs = resp.bytes().await?;
                 let len = bs.len();
                 let evs: Vec<Value> = serde_json::from_slice(&bs)?;
@@ -253,11 +253,17 @@ pub async fn scrape_polymarket(client: &Client) -> BookCycleResult {
                 http_reqs += 1;
                 raw_bytes += rb;
                 errors += malformed;
+                if malformed > 0 {
+                    note_error("polymarket", &format!("{malformed} rows without usable ids"));
+                }
                 for o in offs {
                     all_offers.insert(format!("{}:{}", o.market_id_raw, o.selection_id_raw), o);
                 }
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_fetch_error("polymarket", &*e);
+            }
         }
     }
 
