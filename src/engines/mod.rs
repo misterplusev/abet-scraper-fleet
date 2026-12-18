@@ -58,7 +58,7 @@ pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] =
     ("betway", SelectionIdentityMode::VerifiedNativeUpstream),
     ("bookmaker", SelectionIdentityMode::DocumentedLocalComposite),
     ("bovada", SelectionIdentityMode::VerifiedNativeUpstream),
-    ("draftkings", SelectionIdentityMode::DocumentedLocalComposite),
+    ("draftkings", SelectionIdentityMode::VerifiedNativeUpstream),
     ("espnbet", SelectionIdentityMode::DocumentedLocalComposite),
     ("fanduel", SelectionIdentityMode::VerifiedNativeUpstream),
     ("fliff", SelectionIdentityMode::DocumentedLocalComposite),
@@ -97,7 +97,7 @@ mod tests {
         assert_eq!(ENGINE_SELECTION_IDENTITY_REGISTRY.len(), 29);
         assert_eq!(
             engine_selection_identity_mode("draftkings"),
-            Some(SelectionIdentityMode::DocumentedLocalComposite)
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
         );
         assert_eq!(
             engine_selection_identity_mode("betmgm"),

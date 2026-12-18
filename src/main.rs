@@ -34,7 +34,7 @@ use crate::engines::{
     bookmaker::scrape_bookmaker,
     bovada::scrape_bovada,
     build_http2_client,
-    draftkings::scrape_draftkings,
+    draftkings::{scrape_draftkings_board, scrape_draftkings_deep},
     espnbet::scrape_espnbet,
     fanduel::scrape_fanduel,
     fliff::scrape_fliff,
@@ -703,6 +703,10 @@ async fn run_cloud_actor_daemon() {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(14);
+    let draftkings_deep_events: usize = std::env::var("DRAFTKINGS_DEEP_EVENTS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3);
 
     // Non-blocking per-book Hub publisher: Space #1 WAL-ACK pushes never stall a scraper actor.
     // The slot carries the SAME `Arc` the store holds, so no extra copy of the offers exists.
@@ -822,8 +826,34 @@ async fn run_cloud_actor_daemon() {
     spawn_actor!("lowvig", c, scrape_lowvig(&c));
     spawn_actor!("bookmaker", c, scrape_bookmaker(&c));
     spawn_actor!("betway", c, scrape_betway(&c));
+    // DraftKings Direct Native (dkusaz, wreq Chrome137 TLS/HTTP2) dual-lane:
+    //  1. Fast Tier-0 board lane: 20 league roots every ~3s (ML/Spread/Total/Puck Line/Run Line...)
+    //  2. Deep all-tab event lane: top N live/upcoming events (props, milestones, alt lines)
+    spawn_paced_actor!("draftkings", 3, c, scrape_draftkings_board(&c));
+    if enabled_book("draftkings") && draftkings_deep_events > 0 {
+        let c_deep = client.clone();
+        let tr = tracker.clone();
+        let ttx = telemetry_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let res = scrape_draftkings_deep(&c_deep, draftkings_deep_events).await;
+                let deltas = tr.lock().unwrap().ingest(&res.offers);
+                if ttx.receiver_count() > 0 {
+                    for d in &deltas {
+                        if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
+                            let _ = ttx.send(line);
+                        }
+                    }
+                }
+                if res.offers.is_empty() {
+                    tokio::time::sleep(Duration::from_secs(90)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }
+        });
+    }
     // Dedicated per-book Rust US-regulated modules (`reqwest + rustls` via budget-capped shared proxy cache; 60s check loop)
-    spawn_paced_actor!("draftkings", 60, c, scrape_draftkings(&c));
     spawn_paced_actor!("betmgm", 60, c, scrape_betmgm(&c));
     spawn_paced_actor!("hardrock", 60, c, scrape_hardrock(&c));
     spawn_paced_actor!("espnbet", 60, c, scrape_espnbet(&c));

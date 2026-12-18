@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install BoringSSL build dependencies (wreq Chrome137 transport)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config cmake nasm clang libclang-dev perl build-essential
       - name: Run Rust unit tests
         run: cargo test --verbose
       - name: Build Linux release binary

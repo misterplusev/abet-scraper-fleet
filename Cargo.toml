@@ -7,6 +7,8 @@ description = "Zero-sleep cloud-native Linux Rust sportsbook/exchange scraper fl
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "json"] }
+wreq = { version = "=0.15.3", features = ["json", "gzip", "brotli"] }
+wreq-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
