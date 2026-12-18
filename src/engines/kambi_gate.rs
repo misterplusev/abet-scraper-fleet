@@ -197,6 +197,18 @@ impl KambiGate {
         );
     }
 
+    /// Why Kambi skins are not being fetched right now: "refused" until the next success, "paused" for a rate limit.
+    pub fn blocked_state(&self) -> Option<&'static str> {
+        let g = self.lock();
+        if g.refusal_pauses > 0 {
+            Some("refused")
+        } else if g.cooldown_until.map_or(false, |u| Instant::now() < u) {
+            Some("paused")
+        } else {
+            None
+        }
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         let g = self.lock();
         let left = g
@@ -283,8 +295,10 @@ mod tests {
         assert_ne!(g.try_slot(Lane::Priority, t1), Slot::Cooldown(Duration::from_secs(300)));
         g.refused_at(410, "", t1);
         assert_eq!(g.try_slot(Lane::Priority, t1), Slot::Cooldown(Duration::from_secs(600)));
+        assert_eq!(g.blocked_state(), Some("refused"));
         g.on_ok();
         assert_eq!(g.lock().refused_in_a_row, 0);
+        assert_ne!(g.blocked_state(), Some("refused"));
     }
 
     #[test]

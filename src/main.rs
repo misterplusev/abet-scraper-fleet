@@ -743,6 +743,7 @@ async fn run_cloud_actor_daemon() {
     macro_rules! spawn_actor {
         ($slug:expr, $c_ident:ident, $call:expr) => {{
             if enabled_book($slug) {
+                store.lock().unwrap().expected_books.insert($slug.to_string());
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
@@ -775,6 +776,7 @@ async fn run_cloud_actor_daemon() {
     macro_rules! spawn_paced_actor {
         ($slug:expr, $sleep_s:expr, $c_ident:ident, $call:expr) => {{
             if enabled_book($slug) {
+                store.lock().unwrap().expected_books.insert($slug.to_string());
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
@@ -869,6 +871,7 @@ async fn run_cloud_actor_daemon() {
     spawn_paced_actor!("espnbet", 60, c, scrape_espnbet(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
     if enabled_book("prizepicks") {
+        store.lock().unwrap().expected_books.insert("prizepicks".to_string());
         let c = client.clone();
         let tr = tracker.clone();
         let st = store.clone();
@@ -896,6 +899,7 @@ async fn run_cloud_actor_daemon() {
         if !enabled_book(skin.book_name) {
             continue;
         }
+        store.lock().unwrap().expected_books.insert(skin.book_name.to_string());
         let sk = skin.clone();
         let priority = kambi_lane(sk.book_name) == Lane::Priority;
         let deep_n = if priority || matches!(sk.book_name, "betparx_pa" | "betuk") { 12 } else { 0 };

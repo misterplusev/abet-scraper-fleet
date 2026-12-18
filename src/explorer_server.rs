@@ -8,7 +8,7 @@
 //!   - `GET /api/telemetry/stream`-> Zero-latency NDJSON live broadcast stream (delta ticks + book heartbeats)
 //!   - `GET /health`              -> Lightweight HF Space health check JSON
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use crate::alloc_tune;
 use crate::delta::{DeltaTracker, SeriesQuery};
 use crate::delta_spool::DeltaSpool;
-use crate::engines::{kambi_gate::kambi_gate, last_errors, BookTelemetry};
+use crate::engines::{kambi::KAMBI_VERIFIED_SKINS, kambi_gate::kambi_gate, last_errors, BookTelemetry};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::matrix::reconcile_books;
 use crate::rosetta::CanonicalOffer;
@@ -39,6 +39,8 @@ pub struct BookRollingStats {
     pub deltas_total: u64,
     pub zero_offer_cycles: u64,
     pub error_cycles: u64,
+    /// Cycles in a row, up to now, without a single offer.
+    pub empty_streak: u32,
 }
 
 impl BookRollingStats {
@@ -54,6 +56,9 @@ impl BookRollingStats {
         }
         if offers == 0 {
             self.zero_offer_cycles += 1;
+            self.empty_streak += 1;
+        } else {
+            self.empty_streak = 0;
         }
     }
 
@@ -92,8 +97,24 @@ impl BookRollingStats {
     }
 }
 
+/// One word per book for `/health`, so a momentary zero is not mistaken for a failure:
+/// `ok`, `empty_now` (1-2 empty cycles), `failing` (3+ empty with errors), `no_markets` (3+ empty without errors),
+/// `waiting` (no finished cycle yet), `refused` / `paused` (the Kambi pacer has stopped asking).
+pub fn book_state(finished: bool, offers: usize, errors: usize, empty_streak: u32, blocked: Option<&'static str>) -> &'static str {
+    match (finished, offers, blocked) {
+        (true, 1.., _) => "ok",
+        (_, _, Some(why)) => why,
+        (false, _, None) => "waiting",
+        (true, 0, None) if empty_streak < 3 => "empty_now",
+        (true, 0, None) if errors > 0 => "failing",
+        (true, 0, None) => "no_markets",
+    }
+}
+
 #[derive(Default)]
 pub struct LiveFleetStore {
+    /// Every book that has an actor, so `/health` also lists the ones that have not reported yet.
+    pub expected_books: BTreeSet<String>,
     /// Latest offers per book, shared (`Arc`) with the Hub publisher and `/api/snapshot`:
     /// one copy in RAM instead of one per consumer.
     pub offers_by_book: BTreeMap<String, Arc<Vec<CanonicalOffer>>>,
@@ -415,16 +436,26 @@ pub async fn serve_explorer_http(
                         let empty = crate::explorer_server::BookRollingStats::default();
                         let mut books_json = BTreeMap::new();
                         let last_errs = last_errors();
-                        for (bk, tel) in &s.telemetry_by_book {
+                        let mut states: BTreeMap<&'static str, usize> = BTreeMap::new();
+                        let kambi_blocked = kambi_gate().blocked_state();
+                        let all_books: BTreeSet<&String> = s.expected_books.iter().chain(s.telemetry_by_book.keys()).collect();
+                        for bk in all_books {
+                            let tel = s.telemetry_by_book.get(bk);
+                            let (offers, errors) = tel.map_or((0, 0), |t| (t.total_offers, t.errors_count));
                             let rs = s.book_stats.get(bk).unwrap_or(&empty);
+                            let blocked = kambi_blocked.filter(|_| KAMBI_VERIFIED_SKINS.iter().any(|k| k.book_name == bk.as_str()));
+                            let state = book_state(tel.is_some(), offers, errors, rs.empty_streak, blocked);
+                            *states.entry(state).or_insert(0) += 1;
                             books_json.insert(
                                 bk.clone(),
                                 serde_json::json!({
+                                    "state": state,
+                                    "empty_streak": rs.empty_streak,
                                     "cycles": s.cycles_by_book.get(bk).copied().unwrap_or(0),
-                                    "last_ms": tel.cycle_ms,
-                                    "offers": tel.total_offers,
-                                    "limits": tel.offers_with_limit_usd,
-                                    "errors": tel.errors_count,
+                                    "last_ms": tel.map_or(0.0, |t| t.cycle_ms),
+                                    "offers": offers,
+                                    "limits": tel.map_or(0, |t| t.offers_with_limit_usd),
+                                    "errors": errors,
                                     "heartbeat_ms": t.last_heartbeat_ms_by_book.get(bk).copied().unwrap_or(0),
                                     "cycles_per_min": rs.cycles_per_min(),
                                     "deltas_per_min": rs.deltas_per_min(),
@@ -465,6 +496,8 @@ pub async fn serve_explorer_http(
                                 "known_left": t.known_contracts.len(),
                             },
                             "books_active": s.telemetry_by_book.len(),
+                            "books_expected": s.expected_books.len(),
+                            "book_states": states,
                             "total_deltas_emitted": t.total_deltas_emitted,
                             "total_contracts_tracked": t.series_by_key.len(),
                             "total_ticks_stored": t.total_stored_ticks(),
@@ -484,5 +517,27 @@ pub async fn serve_explorer_http(
 
             let _ = sock.write_all(&resp).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_momentary_zero_is_not_reported_as_a_failure() {
+        let mut rs = BookRollingStats::default();
+        let mut seen = Vec::new();
+        for offers in [10usize, 0, 0, 0, 0, 7] {
+            rs.record(0, 0, u64::from(offers == 0), offers);
+            seen.push(book_state(true, offers, usize::from(offers == 0), rs.empty_streak, None));
+        }
+        assert_eq!(seen, vec!["ok", "empty_now", "empty_now", "failing", "failing", "ok"]);
+        assert_eq!(book_state(true, 0, 0, 9, None), "no_markets");
+        assert_eq!(book_state(false, 0, 0, 0, None), "waiting");
+        assert_eq!(book_state(false, 0, 0, 0, Some("refused")), "refused");
+        assert_eq!(book_state(true, 0, 5, 9, Some("paused")), "paused");
+        // Offers from the last good fetch are still current: the pause does not hide them.
+        assert_eq!(book_state(true, 900, 5, 0, Some("refused")), "ok");
     }
 }
