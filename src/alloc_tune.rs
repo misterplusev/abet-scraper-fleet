@@ -62,6 +62,23 @@ fn read_u64(path: &str) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Container CPU: cumulative seconds used / throttled (cgroup v2) and the load average.
+pub fn container_cpu_json() -> serde_json::Value {
+    let stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").unwrap_or_default();
+    let secs = |key: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(key).and_then(|r| r.trim().parse::<f64>().ok()))
+            .map(|us| (us / 100_000.0).round() / 10.0)
+    };
+    let load = std::fs::read_to_string("/proc/loadavg").ok();
+    serde_json::json!({
+        "usage_sec": secs("usage_usec "),
+        "throttled_sec": secs("throttled_usec "),
+        "load_1m": load.as_deref().and_then(|l| l.split(' ').next()).and_then(|v| v.parse::<f64>().ok()),
+        "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+    })
+}
+
 /// Whole-container memory (cgroup v2, then v1). The Rust RSS alone misses the Python launcher.
 pub fn container_memory_json() -> serde_json::Value {
     let mib = |b: Option<u64>| b.map(|v| ((v as f64 / 1_048_576.0) * 10.0).round() / 10.0);

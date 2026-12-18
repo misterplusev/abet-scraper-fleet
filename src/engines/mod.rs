@@ -15,6 +15,7 @@ pub mod gemini;
 pub mod hardrock;
 pub mod kalshi;
 pub mod kambi;
+pub mod kambi_gate;
 pub mod lowvig;
 pub mod manifold;
 pub mod matchbook;
@@ -184,6 +185,35 @@ pub struct BookTelemetry {
 pub struct BookCycleResult {
     pub telemetry: BookTelemetry,
     pub offers: Vec<CanonicalOffer>,
+}
+
+static LAST_ERRORS: std::sync::Mutex<std::collections::BTreeMap<String, (i64, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Remembers why a book last failed; shown as `last_error` on `/health`. Never pass a URL (they carry keys).
+pub fn note_error(book: &str, msg: &str) {
+    let mut g = LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let short: String = msg.chars().take(160).collect();
+    g.insert(book.to_string(), (chrono::Utc::now().timestamp_millis(), short));
+}
+
+pub fn last_errors() -> std::collections::BTreeMap<String, (i64, String)> {
+    LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Transport error text without the URL, down to its root cause ("connection reset", "GOAWAY", ...).
+pub fn short_reqwest_err(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(inner) = src {
+        msg = inner.to_string();
+        src = inner.source();
+    }
+    if e.is_timeout() {
+        msg = format!("timeout ({msg})");
+    }
+    msg
 }
 
 pub fn build_http2_client() -> Client {

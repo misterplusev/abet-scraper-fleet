@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use crate::alloc_tune;
 use crate::delta::{DeltaTracker, SeriesQuery};
 use crate::delta_spool::DeltaSpool;
-use crate::engines::BookTelemetry;
+use crate::engines::{kambi_gate::kambi_gate, last_errors, BookTelemetry};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
 use crate::matrix::reconcile_books;
 use crate::rosetta::CanonicalOffer;
@@ -414,6 +414,7 @@ pub async fn serve_explorer_http(
                         let s = st.lock().unwrap();
                         let empty = crate::explorer_server::BookRollingStats::default();
                         let mut books_json = BTreeMap::new();
+                        let last_errs = last_errors();
                         for (bk, tel) in &s.telemetry_by_book {
                             let rs = s.book_stats.get(bk).unwrap_or(&empty);
                             books_json.insert(
@@ -431,6 +432,7 @@ pub async fn serve_explorer_http(
                                     "errors_total": rs.errors_total,
                                     "error_cycles": rs.error_cycles,
                                     "zero_offer_cycles": rs.zero_offer_cycles,
+                                    "last_error": last_errs.get(bk).map(|(at, msg)| serde_json::json!({"at_ms": at, "msg": msg})),
                                 }),
                             );
                         }
@@ -454,6 +456,14 @@ pub async fn serve_explorer_http(
                             "uptime_sec": up_s,
                             "rss_mib": rss_fn(),
                             "memory": mem,
+                            "cpu": alloc_tune::container_cpu_json(),
+                            "kambi_gate": kambi_gate().status_json(),
+                            "opens": {
+                                "spooled": t.opens_spooled,
+                                "already_archived_today": t.opens_already_archived,
+                                "moves_while_down": t.moves_while_down,
+                                "known_left": t.known_contracts.len(),
+                            },
                             "books_active": s.telemetry_by_book.len(),
                             "total_deltas_emitted": t.total_deltas_emitted,
                             "total_contracts_tracked": t.series_by_key.len(),

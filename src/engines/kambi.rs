@@ -3,15 +3,16 @@
 //! Includes OC-W6-3 Masked-HTTP-200 Geo-Block Guard: rejects Kambi responses whose
 //! body contains "403 - Not Available" or HTML instead of JSON BEFORE decoding.
 
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::kambi_gate::{kambi_gate, Lane};
+use crate::engines::{note_error, short_reqwest_err, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
     norm_team, norm_text, parse_discrete_predicate, CanonicalOffer,
@@ -79,31 +80,37 @@ fn is_masked_kambi_403(bytes: &[u8]) -> bool {
     low.contains("403 - not available") || low.contains("<html") || low.contains("access denied")
 }
 
-/// Polite Kambi GET with automatic HTTP 429 exponential backoff so shared EU/US Kambi hosts
-/// never suffer zero-offer cycles on BetRivers or Bally Bet.
-async fn kambi_get_bytes(client: &Client, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut backoff_ms = 1200u64;
-    for attempt in 0..3u8 {
-        let resp = client.get(url).send().await?;
-        let status = resp.status();
-        if status.as_u16() == 429 && attempt < 2 {
-            let wait = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|secs| (secs.min(8)) * 1000)
-                .unwrap_or(backoff_ms);
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-            backoff_ms = (backoff_ms * 2).min(5000);
-            continue;
-        }
-        if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()).into());
-        }
-        return Ok(resp.bytes().await?.to_vec());
+/// One paced Kambi GET. A 429/503 pauses every Kambi request in the process (see `kambi_gate`); it is not
+/// retried here, because retrying a rate limit skin by skin is what kept it tripped.
+async fn kambi_get_json(client: &Client, url: &str, lane: Lane) -> Result<(usize, KambiBody), String> {
+    let gate = kambi_gate();
+    gate.acquire(lane).await?;
+    let resp = client.get(url).send().await.map_err(short_reqwest_err)?;
+    let status = resp.status().as_u16();
+    if status == 429 || status == 503 {
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        gate.on_block(status, retry_after);
+        return Err(format!("HTTP {status}"));
     }
-    Err("HTTP 429 after retries".into())
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let bytes = resp.bytes().await.map_err(short_reqwest_err)?;
+    gate.on_ok();
+    if is_masked_kambi_403(&bytes) {
+        return Ok((bytes.len(), KambiBody::GeoBlocked));
+    }
+    let val = serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("json: {e}"))?;
+    Ok((bytes.len(), KambiBody::Json(val)))
+}
+
+enum KambiBody {
+    Json(Value),
+    GeoBlocked,
 }
 
 pub fn parse_kambi_betoffers_for_event(
@@ -251,194 +258,321 @@ const KAMBI_FUTURES_SPORTS: &[(&str, &str)] = &[
     ("baseball", "Baseball"),
 ];
 
-pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_events: usize) -> BookCycleResult {
+/// Sports refreshed on every cycle. The other ~22 (darts, cricket, winter sports, ...) are refreshed on
+/// `KambiPlan::tail_s`, or on `live_s` while they have a live event.
+const KAMBI_MAJOR_SPORTS: &[&str] =
+    &["american_football", "basketball", "ice_hockey", "baseball", "football", "tennis", "ufc_mma"];
+
+/// US skins that get the fast lane.
+pub fn kambi_lane(book: &str) -> Lane {
+    if matches!(book, "betrivers_az" | "betrivers_pa" | "ballybet") {
+        Lane::Priority
+    } else {
+        Lane::Secondary
+    }
+}
+
+/// How often each part of a skin's board is re-fetched (seconds; 0 = every cycle).
+#[derive(Debug, Clone, Copy)]
+pub struct KambiPlan {
+    pub groups_s: u64,
+    pub tail_s: u64,
+    pub live_s: u64,
+    pub futures_s: u64,
+    pub deep_s: u64,
+}
+
+impl KambiPlan {
+    pub const FULL: KambiPlan = KambiPlan { groups_s: 0, tail_s: 0, live_s: 0, futures_s: 0, deep_s: 0 };
+    const PRIORITY: KambiPlan = KambiPlan { groups_s: 600, tail_s: 180, live_s: 25, futures_s: 900, deep_s: 45 };
+    const SECONDARY: KambiPlan = KambiPlan { groups_s: 1800, tail_s: 600, live_s: 0, futures_s: 1800, deep_s: 240 };
+
+    pub fn for_book(book: &str) -> KambiPlan {
+        match kambi_lane(book) {
+            Lane::Priority => Self::PRIORITY,
+            Lane::Secondary => Self::SECONDARY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegKind {
+    Major,
+    Tail,
+    Futures,
+    Deep,
+}
+
+/// One independently refreshed slice of a skin's board, with the offers of its last good fetch.
+#[derive(Debug)]
+struct Segment {
+    kind: SegKind,
+    term: String,
+    name: String,
+    fetched: Option<Instant>,
+    live: bool,
+    offers: Vec<CanonicalOffer>,
+}
+
+impl Segment {
+    fn new(kind: SegKind, term: &str, name: &str) -> Self {
+        Segment { kind, term: term.to_string(), name: name.to_string(), fetched: None, live: false, offers: Vec::new() }
+    }
+
+    fn is_due(&self, plan: &KambiPlan, now: Instant) -> bool {
+        let Some(at) = self.fetched else { return true };
+        let every = match self.kind {
+            SegKind::Major => 0,
+            SegKind::Tail if self.live => plan.live_s,
+            SegKind::Tail => plan.tail_s,
+            SegKind::Futures => plan.futures_s,
+            SegKind::Deep => plan.deep_s,
+        };
+        // 0.8x..1.2x per segment, so slices first fetched together do not all come due together.
+        let spread = 0.8 + 0.4 * (fnv32(&self.term) % 1000) as f64 / 1000.0;
+        now.duration_since(at).as_secs_f64() >= every as f64 * spread
+    }
+
+    /// Past this age a price is dropped rather than shown as current, and the cycle counts an error.
+    fn is_expired(&self, now: Instant) -> bool {
+        let max_s = match (self.live, self.kind) {
+            (true, _) => 180,
+            (false, SegKind::Futures) => 3_600,
+            (false, _) => 900,
+        };
+        self.fetched.map_or(false, |at| now.duration_since(at).as_secs() > max_s)
+    }
+}
+
+fn fnv32(s: &str) -> u32 {
+    s.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
+}
+
+/// Per-skin memory between cycles.
+#[derive(Debug, Default)]
+pub struct KambiSkinState {
+    groups_at: Option<Instant>,
+    segs: BTreeMap<String, Segment>,
+}
+
+impl KambiSkinState {
+    /// Adds new sports and drops sports Kambi no longer lists.
+    fn set_sports(&mut self, sports: &[(String, String)]) {
+        let keep: HashSet<String> = sports.iter().map(|(t, _)| format!("s:{t}")).collect();
+        self.segs.retain(|k, _| !k.starts_with("s:") || keep.contains(k));
+        for (term, name) in sports {
+            let kind = if KAMBI_MAJOR_SPORTS.contains(&term.as_str()) { SegKind::Major } else { SegKind::Tail };
+            self.segs.entry(format!("s:{term}")).or_insert_with(|| Segment::new(kind, term, name));
+        }
+    }
+
+    fn set_deep(&mut self, events: &[(String, String)]) {
+        let keep: HashSet<String> = events.iter().map(|(id, _)| format!("z:{id}")).collect();
+        self.segs.retain(|k, _| !k.starts_with("z:") || keep.contains(k));
+        for (id, sport) in events {
+            self.segs.entry(format!("z:{id}")).or_insert_with(|| Segment::new(SegKind::Deep, id, sport));
+        }
+    }
+
+    fn due(&self, prefix: &str, plan: &KambiPlan, now: Instant) -> Vec<(String, SegKind, String, String)> {
+        self.segs
+            .iter()
+            .filter(|(k, s)| k.starts_with(prefix) && s.is_due(plan, now))
+            .map(|(k, s)| (k.clone(), s.kind, s.term.clone(), s.name.clone()))
+            .collect()
+    }
+}
+
+/// Top NFL/NBA first, then NHL/NCAA events, for the all-market event pages.
+fn deep_targets(state: &KambiSkinState, max_events: usize) -> Vec<(String, String)> {
+    let mut prio: Vec<(u8, String, String)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (key, seg) in &state.segs {
+        if !key.starts_with("s:") {
+            continue;
+        }
+        for o in &seg.offers {
+            if o.event_id_raw.is_empty() || !seen.insert(o.event_id_raw.as_str()) {
+                continue;
+            }
+            let lg = o.league.to_ascii_uppercase();
+            let p = if lg.contains("NFL") || lg.contains("NBA") {
+                0
+            } else if lg.contains("NHL") || lg.contains("NCAAB") || lg.contains("NCAAF") {
+                1
+            } else {
+                continue;
+            };
+            prio.push((p, o.event_id_raw.clone(), o.sport.clone()));
+        }
+    }
+    prio.sort();
+    prio.into_iter().take(max_events).map(|(_, id, sp)| (id, sp)).collect()
+}
+
+pub async fn scrape_kambi_skin(
+    client: &Client,
+    skin: &KambiSkin,
+    max_deep_events: usize,
+    plan: &KambiPlan,
+    state: &mut KambiSkinState,
+) -> BookCycleResult {
     let t0 = Instant::now();
-    let observed_ms = Utc::now().timestamp_millis();
+    let lane = kambi_lane(skin.book_name);
     let base = format!("https://{}/offering/v2018/{}", skin.host, skin.skin_code);
 
     let mut raw_bytes = 0usize;
     let mut http_reqs = 0usize;
     let mut errors = 0usize;
     let mut masked_geo = false;
-    let mut sport_slugs: Vec<(String, String)> = Vec::new();
+    let fail = |errors: &mut usize, what: &str, e: &str| {
+        *errors += 1;
+        note_error(skin.book_name, &format!("{what}: {e}"));
+    };
 
-    let grp_url = format!("{base}/group.json?lang={}&market={}", skin.lang, skin.market);
-    match kambi_get_bytes(client, &grp_url).await {
-        Ok(bs) => {
-            http_reqs += 1;
-            raw_bytes += bs.len();
-            if is_masked_kambi_403(&bs) {
+    // Sport list: changes rarely, so a failed refresh keeps the previous one.
+    if state.groups_at.map_or(true, |at| at.elapsed().as_secs() >= plan.groups_s) {
+        let url = format!("{base}/group.json?lang={}&market={}", skin.lang, skin.market);
+        match kambi_get_json(client, &url, lane).await {
+            Ok((n, KambiBody::GeoBlocked)) => {
+                http_reqs += 1;
+                raw_bytes += n;
                 masked_geo = true;
-            } else if let Ok(val) = serde_json::from_slice::<Value>(&bs) {
-                if let Some(groups) = val.pointer("/group/groups").and_then(|v| v.as_array()) {
-                    for g in groups {
-                        let term = g.get("termKey").and_then(|v| v.as_str()).unwrap_or("");
-                        let name = g.get("englishName").or_else(|| g.get("name")).and_then(|v| v.as_str()).unwrap_or(term);
-                        let ev_cnt = g.get("eventCount").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if !term.is_empty() && ev_cnt > 0 {
-                            sport_slugs.push((term.to_string(), name.to_string()));
-                        }
+                fail(&mut errors, "group.json", "geo-blocked page");
+            }
+            Ok((n, KambiBody::Json(val))) => {
+                http_reqs += 1;
+                raw_bytes += n;
+                let mut sports: Vec<(String, String)> = Vec::new();
+                for g in val.pointer("/group/groups").and_then(|v| v.as_array()).into_iter().flatten() {
+                    let term = g.get("termKey").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = g.get("englishName").or_else(|| g.get("name")).and_then(|v| v.as_str()).unwrap_or(term);
+                    if !term.is_empty() && g.get("eventCount").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+                        sports.push((term.to_string(), name.to_string()));
                     }
                 }
-            }
-        }
-        Err(_) => {
-            errors += 1;
-        }
-    }
-
-    let results: Vec<_> = stream::iter(sport_slugs)
-        .map(|(term, name)| {
-            let client = client.clone();
-            let base = base.clone();
-            let book = skin.book_name;
-            let market = skin.market;
-            let lang = skin.lang;
-            async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang={lang}&market={market}&useCombined=true&useCombinedLive=true");
-                let bs = kambi_get_bytes(&client, &url).await?;
-                if is_masked_kambi_403(&bs) {
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len(), true));
-                }
-                let val: Value = serde_json::from_slice(&bs)?;
-                let offs = parse_kambi_list_view(book, &val, &name, observed_ms);
-                Ok((offs, bs.len(), false))
-            }
-        })
-        .buffer_unordered(2)
-        .collect()
-        .await;
-
-    let mut all_offers: HashMap<String, CanonicalOffer> = HashMap::new();
-    let mut active_sports: HashSet<String> = HashSet::new();
-    for r in results {
-        match r {
-            Ok((offs, rb, geo)) => {
-                http_reqs += 1;
-                raw_bytes += rb;
-                if geo {
-                    masked_geo = true;
-                }
-                for o in offs {
-                    active_sports.insert(o.sport.clone());
-                    all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
-                }
-            }
-            Err(_) => errors += 1,
-        }
-    }
-
-    let tier0_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-
-    // Tier-1 Deep Props / Team Props / Alt Lines (/betoffer/event/{id}.json — up to 766 betOffers/game!)
-    // + Futures / Outrights (/listView/{sport}/all/all/all/competitions.json) on flagged skins!
-    if max_deep_events > 0 && !masked_geo {
-        // 1. Futures & Outrights for US major sports
-        let fut_targets: Vec<(String, String)> = KAMBI_FUTURES_SPORTS
-            .iter()
-            .map(|(t, n)| ((*t).to_string(), (*n).to_string()))
-            .collect();
-        let fut_res: Vec<_> = stream::iter(fut_targets)
-            .map(|(term, name)| {
-                let client = client.clone();
-                let base = base.clone();
-                let book = skin.book_name;
-                let market = skin.market;
-                let lang = skin.lang;
-                async move {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    let url = format!("{base}/listView/{term}/all/all/all/competitions.json?lang={lang}&market={market}");
-                    let bs = kambi_get_bytes(&client, &url).await?;
-                    if is_masked_kambi_403(&bs) {
-                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len()));
-                    }
-                    let val: Value = serde_json::from_slice(&bs)?;
-                    let offs = parse_kambi_list_view(book, &val, &name, observed_ms);
-                    Ok((offs, bs.len()))
-                }
-            })
-            .buffer_unordered(2)
-            .collect()
-            .await;
-
-        for r in fut_res {
-            if let Ok((offs, rb)) = r {
-                http_reqs += 1;
-                raw_bytes += rb;
-                for o in offs {
-                    active_sports.insert(o.sport.clone());
-                    all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
-                }
-            }
-        }
-
-        // 2. Deep event props / team props / alt lines for top NFL/NBA/NHL matchups
-        let mut prio_events: Vec<(u8, String, String)> = Vec::new();
-        let mut seen_eids: HashSet<String> = HashSet::new();
-        for o in all_offers.values() {
-            if !o.event_id_raw.is_empty() && seen_eids.insert(o.event_id_raw.clone()) {
-                let lg = o.league.to_ascii_uppercase();
-                let prio = if lg.contains("NFL") || lg.contains("NBA") {
-                    0
-                } else if lg.contains("NHL") || lg.contains("NCAAB") || lg.contains("NCAAF") {
-                    1
+                if sports.is_empty() {
+                    fail(&mut errors, "group.json", "no sports listed");
                 } else {
-                    2
-                };
-                if prio <= 1 {
-                    prio_events.push((prio, o.event_id_raw.clone(), o.sport.clone()));
+                    state.set_sports(&sports);
+                    state.groups_at = Some(Instant::now());
                 }
             }
+            Err(e) => fail(&mut errors, "group.json", &e),
         }
-        prio_events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let deep_ids: Vec<(String, String)> = prio_events
-            .into_iter()
-            .take(max_deep_events)
-            .map(|(_, id, sp)| (id, sp))
-            .collect();
+    }
+    if max_deep_events > 0 && state.groups_at.is_some() {
+        for (term, name) in KAMBI_FUTURES_SPORTS {
+            state.segs.entry(format!("f:{term}")).or_insert_with(|| Segment::new(SegKind::Futures, term, name));
+        }
+    }
 
-        let deep_res: Vec<_> = stream::iter(deep_ids)
-            .map(|(eid, sp)| {
-                let client = client.clone();
-                let base = base.clone();
-                let book = skin.book_name;
-                let market = skin.market;
-                let lang = skin.lang;
+    // Sports and futures first; event pages second, because their targets come from the sports.
+    let mut tier0_ms = 0.0;
+    for pass in 0..2 {
+        let now = Instant::now();
+        let due = if pass == 0 {
+            let mut d = state.due("s:", plan, now);
+            d.extend(state.due("f:", plan, now));
+            d
+        } else {
+            if max_deep_events == 0 {
+                break;
+            }
+            let targets = deep_targets(state, max_deep_events);
+            state.set_deep(&targets);
+            state.due("z:", plan, now)
+        };
+        let results: Vec<_> = stream::iter(due)
+            .map(|(key, kind, term, name)| {
+                let (client, base, sk) = (client.clone(), base.clone(), skin.clone());
                 async move {
-                    tokio::time::sleep(Duration::from_millis(90)).await;
-                    let url = format!("{base}/betoffer/event/{eid}.json?lang={lang}&market={market}&includeParticipants=true");
-                    let bs = kambi_get_bytes(&client, &url).await?;
-                    if is_masked_kambi_403(&bs) {
-                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len()));
-                    }
-                    let val: Value = serde_json::from_slice(&bs)?;
-                    let Some(ev) = val.get("events").and_then(|v| v.as_array()).and_then(|a| a.first()) else {
-                        return Ok((Vec::new(), bs.len()));
+                    let (lang, market) = (sk.lang, sk.market);
+                    let url = match kind {
+                        SegKind::Major | SegKind::Tail => format!("{base}/listView/{term}/all/all/all/matches.json?lang={lang}&market={market}&useCombined=true&useCombinedLive=true"),
+                        SegKind::Futures => format!("{base}/listView/{term}/all/all/all/competitions.json?lang={lang}&market={market}"),
+                        SegKind::Deep => format!("{base}/betoffer/event/{term}.json?lang={lang}&market={market}&includeParticipants=true"),
                     };
-                    let Some(bos) = val.get("betOffers").and_then(|v| v.as_array()) else {
-                        return Ok((Vec::new(), bs.len()));
-                    };
-                    let offs = parse_kambi_betoffers_for_event(book, ev, bos, &sp, observed_ms);
-                    Ok((offs, bs.len()))
+                    let got = kambi_get_json(&client, &url, lane).await;
+                    let observed_ms = Utc::now().timestamp_millis();
+                    let parsed = got.map(|(n, body)| {
+                        let offs = match body {
+                            KambiBody::GeoBlocked => None,
+                            KambiBody::Json(val) if kind == SegKind::Deep => Some(
+                                match (
+                                    val.get("events").and_then(|v| v.as_array()).and_then(|a| a.first()),
+                                    val.get("betOffers").and_then(|v| v.as_array()),
+                                ) {
+                                    (Some(ev), Some(bos)) => parse_kambi_betoffers_for_event(sk.book_name, ev, bos, &name, observed_ms),
+                                    _ => Vec::new(),
+                                },
+                            ),
+                            KambiBody::Json(val) => Some(parse_kambi_list_view(sk.book_name, &val, &name, observed_ms)),
+                        };
+                        (n, offs)
+                    });
+                    (key, term, parsed)
                 }
             })
-            .buffer_unordered(2)
+            .buffer_unordered(3)
             .collect()
             .await;
+        for (key, term, parsed) in results {
+            match parsed {
+                Ok((n, Some(offs))) => {
+                    http_reqs += 1;
+                    raw_bytes += n;
+                    if let Some(seg) = state.segs.get_mut(&key) {
+                        seg.live = offs.iter().any(|o| o.is_live);
+                        seg.offers = offs;
+                        seg.fetched = Some(Instant::now());
+                    }
+                }
+                Ok((n, None)) => {
+                    http_reqs += 1;
+                    raw_bytes += n;
+                    masked_geo = true;
+                    fail(&mut errors, &term, "geo-blocked page");
+                }
+                // A finished event's page is gone: drop its offers, it is not a failure.
+                Err(e) if e == "HTTP 404" && key.starts_with("z:") => {
+                    http_reqs += 1;
+                    if let Some(seg) = state.segs.get_mut(&key) {
+                        seg.offers.clear();
+                        seg.fetched = Some(Instant::now());
+                    }
+                }
+                Err(e) => fail(&mut errors, &term, &e),
+            }
+        }
+        if pass == 0 {
+            tier0_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        }
+    }
 
-        for r in deep_res {
-            if let Ok((offs, rb)) = r {
-                http_reqs += 1;
-                raw_bytes += rb;
-                for o in offs {
-                    active_sports.insert(o.sport.clone());
-                    all_offers.insert(format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap), o);
+    // Full board = every slice's last good offers; the newest observation wins where slices overlap.
+    let now = Instant::now();
+    let mut all_offers: HashMap<String, CanonicalOffer> = HashMap::new();
+    for seg in state.segs.values_mut() {
+        if seg.is_expired(now) {
+            if !seg.offers.is_empty() {
+                seg.offers = Vec::new();
+                fail(&mut errors, &seg.term, "expired, offers dropped");
+            }
+            continue;
+        }
+        for o in &seg.offers {
+            let key = format!("{}:{}:{:?}", o.market_id_raw, o.selection_raw, o.handicap);
+            match all_offers.get(&key) {
+                Some(have) if have.observed_at_ms >= o.observed_at_ms => {}
+                _ => {
+                    all_offers.insert(key, o.clone());
                 }
             }
         }
     }
 
+    let active_sports: HashSet<String> = all_offers.values().map(|o| o.sport.clone()).collect();
     let offers: Vec<CanonicalOffer> = all_offers.into_values().collect();
     let leagues: HashSet<&str> = offers.iter().map(|o| o.league.as_str()).collect();
     let events: HashSet<&str> = offers.iter().map(|o| o.event_id_raw.as_str()).collect();
@@ -473,6 +607,40 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segments_refresh_on_their_own_clock_and_expire_instead_of_serving_stale_prices() {
+        let plan = KambiPlan::for_book("betrivers_az");
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut st = KambiSkinState::default();
+        let sp = |t: &str| (t.to_string(), t.to_string());
+        st.set_sports(&[sp("basketball"), sp("darts")]);
+        assert_eq!(st.due("s:", &plan, t0).len(), 2);
+        for s in st.segs.values_mut() {
+            s.fetched = Some(t0);
+        }
+        // Major sport every cycle; the minor one waits about 180 s, or about 25 s while it is live.
+        assert_eq!(st.due("s:", &plan, at(12)).iter().map(|d| d.2.as_str()).collect::<Vec<_>>(), vec!["basketball"]);
+        assert_eq!(st.due("s:", &plan, at(217)).len(), 2);
+        st.segs.get_mut("s:darts").unwrap().live = true;
+        assert_eq!(st.due("s:", &plan, at(31)).len(), 2);
+        assert!(!st.segs["s:darts"].is_expired(at(170)));
+        assert!(st.segs["s:darts"].is_expired(at(182)));
+        assert!(!st.segs["s:basketball"].is_expired(at(890)));
+        assert!(st.segs["s:basketball"].is_expired(at(902)));
+        // A sport Kambi stops listing goes away; the others keep their state.
+        st.set_sports(&[sp("basketball")]);
+        assert_eq!(st.segs.len(), 1);
+        assert!(st.segs["s:basketball"].fetched.is_some());
+    }
+
+    #[test]
+    fn only_the_three_us_skins_use_the_priority_lane() {
+        let fast: Vec<&str> =
+            KAMBI_VERIFIED_SKINS.iter().map(|s| s.book_name).filter(|b| kambi_lane(b) == Lane::Priority).collect();
+        assert_eq!(fast, vec!["betrivers_pa", "betrivers_az", "ballybet"]);
+    }
 
     #[test]
     fn kambi_masked_200_403_body_is_detected() {

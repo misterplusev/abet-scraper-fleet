@@ -112,6 +112,8 @@ pub struct PriceDelta {
     pub new_limit_usd: Option<f64>,
     pub limit_raised_odds_shortened: bool,
     pub observed_at_ms: i64,
+    /// Stable contract key (the ledger's 64-bit hash as i64), the same across restarts.
+    pub k: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,7 +155,89 @@ pub struct StreamTickFrame {
     pub prev_decimal: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prev_american: Option<i32>,
+    pub k: i64,
     pub tick: StoredTick,
+}
+
+/// Spool line for a first-seen contract: same JSON shape as `StreamTickFrame`, borrowed from the offer, so
+/// spooling ~1.4 M opens after a restart does not clone ~20 strings for each of them.
+#[derive(Serialize)]
+struct OpenFrame<'a> {
+    kind: &'static str,
+    seq: u64,
+    book: &'a str,
+    sport: &'a str,
+    league: &'a str,
+    event_id: &'a str,
+    event_name: &'a str,
+    market_id: &'a str,
+    market_family: &'a str,
+    period: &'a str,
+    selection_id: &'a str,
+    selection_raw: &'a str,
+    subject: &'a str,
+    handicap: Option<f64>,
+    k: i64,
+    tick: StoredTick,
+}
+
+fn tick_of(o: &CanonicalOffer) -> StoredTick {
+    StoredTick {
+        t: o.observed_at_ms,
+        a: o.price_american,
+        d: o.price_decimal as f32,
+        l: o.handicap.map(|v| v as f32),
+        lim: o.limit_usd.map(|v| v as f32),
+        s: 'A',
+    }
+}
+
+pub fn open_frame_json(o: &CanonicalOffer, seq: u64) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&OpenFrame {
+        kind: "tick",
+        seq,
+        book: &o.book,
+        sport: &o.sport,
+        league: &o.league,
+        event_id: &o.event_id_raw,
+        event_name: &o.event_name,
+        market_id: &o.market_id_raw,
+        market_family: &o.canonical_market_family,
+        period: &o.period,
+        selection_id: &o.selection_id_raw,
+        selection_raw: &o.selection_raw,
+        subject: &o.subject,
+        handicap: o.handicap,
+        k: contract_storage_hash(o) as i64,
+        tick: tick_of(o),
+    })
+}
+
+/// Last archived price of a contract that already has a row in today's archive (from a previous run).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnownContract {
+    pub t: i64,
+    pub d: f32,
+    pub a: Option<i32>,
+}
+
+/// `known_contracts.bin`: 24-byte little-endian records `k: i64, t: i64, d: f32, a: i32 (0 = none)`,
+/// written by Space #3's archiver before it starts this process. Truncated tails are ignored.
+pub fn parse_known_contracts(bytes: &[u8]) -> HashMap<u64, KnownContract> {
+    let mut out = HashMap::with_capacity(bytes.len() / 24);
+    for r in bytes.chunks_exact(24) {
+        let i64_at = |i: usize| i64::from_le_bytes(r[i..i + 8].try_into().unwrap());
+        let a = i32::from_le_bytes(r[20..24].try_into().unwrap());
+        out.insert(
+            i64_at(0) as u64,
+            KnownContract {
+                t: i64_at(8),
+                d: f32::from_le_bytes(r[16..20].try_into().unwrap()),
+                a: if a == 0 { None } else { Some(a) },
+            },
+        );
+    }
+    out
 }
 
 #[derive(Debug, Default)]
@@ -239,9 +323,19 @@ pub struct DeltaTracker {
     /// ingesting a page fetched before the Tier-0 lane's newer price). Skipped: they would store ticks
     /// out of time order and emit a fake revert delta. Counted so the skip is never silent.
     pub stale_out_of_order_skipped: u64,
+    /// Contracts already archived today by a previous run. Their open is not spooled again: an unchanged
+    /// price continues the old tick, a changed one is emitted as the real move that happened while down.
+    pub known_contracts: HashMap<u64, KnownContract>,
+    pub opens_spooled: u64,
+    pub opens_already_archived: u64,
+    pub moves_while_down: u64,
+    stored_ticks: usize,
+    first_ingest_ms: i64,
     next_seq: u64,
     ingest_calls: u64,
 }
+
+const KNOWN_CONTRACTS_KEEP_MS: i64 = 2 * 3600 * 1000;
 
 fn book_matches(query_book: &str, ev_book: &str) -> bool {
     if ev_book.eq_ignore_ascii_case(query_book) {
@@ -285,32 +379,25 @@ impl DeltaTracker {
         self.ingest_inner(offers, false).0
     }
 
-    /// Ingests offers and returns `(changed_deltas, initial_opens)`.
-    /// - `changed_deltas`: real price/line/limit moves (streamed live over WS + persisted to Parquet spool).
-    /// - `initial_opens`: first-seen opening prices (persisted to Parquet spool ONLY so even static props
-    ///   retain their true opening timestamp across restarts, without flooding the live WS tape).
-    pub fn ingest_with_opens(&mut self, offers: &[CanonicalOffer]) -> (Vec<PriceDelta>, Vec<PriceDelta>) {
+    /// Ingests offers and returns `(changed_deltas, opens)`.
+    /// - `changed_deltas`: real price/line/limit moves (live WS + archive).
+    /// - `opens`: `(seq, index into offers)` of contracts seen for the first time today (archive only, so a
+    ///   static price still has its opening row without flooding the live tape).
+    pub fn ingest_with_opens(&mut self, offers: &[CanonicalOffer]) -> (Vec<PriceDelta>, Vec<(u64, u32)>) {
         self.ingest_inner(offers, true)
     }
 
-    fn ingest_inner(&mut self, offers: &[CanonicalOffer], emit_opens: bool) -> (Vec<PriceDelta>, Vec<PriceDelta>) {
+    fn ingest_inner(&mut self, offers: &[CanonicalOffer], emit_opens: bool) -> (Vec<PriceDelta>, Vec<(u64, u32)>) {
         let mut changed: Vec<PriceDelta> = Vec::new();
-        let mut opens: Vec<PriceDelta> = Vec::new();
+        let mut opens: Vec<(u64, u32)> = Vec::new();
         let mut latest_ms: i64 = 0;
 
-        for o in offers {
+        for (idx, o) in offers.iter().enumerate() {
             if o.observed_at_ms > latest_ms {
                 latest_ms = o.observed_at_ms;
             }
             let key = contract_storage_hash(o);
-            let tick = StoredTick {
-                t: o.observed_at_ms,
-                a: o.price_american,
-                d: o.price_decimal as f32,
-                l: o.handicap.map(|v| v as f32),
-                lim: o.limit_usd.map(|v| v as f32),
-                s: 'A',
-            };
+            let tick = tick_of(o);
             self.last_heartbeat_ms_by_book
                 .entry(o.book.clone())
                 .and_modify(|ts| {
@@ -358,6 +445,7 @@ impl DeltaTracker {
                             _ => false,
                         };
                         series.ticks.push(tick);
+                        self.stored_ticks += 1;
                         if price_changed {
                             self.total_price_deltas += 1;
                         }
@@ -369,30 +457,7 @@ impl DeltaTracker {
                         }
                         self.next_seq += 1;
                         *self.deltas_by_book.entry(o.book.clone()).or_insert(0) += 1;
-                        let delta = PriceDelta {
-                            seq: self.next_seq,
-                            book: o.book.clone(),
-                            sport: o.sport.clone(),
-                            league: o.league.clone(),
-                            event_id: o.event_id_raw.clone(),
-                            event_name: o.event_name.clone(),
-                            market_id: o.market_id_raw.clone(),
-                            market_family: o.canonical_market_family.clone(),
-                            period: o.period.clone(),
-                            selection_id: o.selection_id_raw.clone(),
-                            selection_raw: o.selection_raw.clone(),
-                            subject: o.subject.clone(),
-                            predicate: o.canonical_predicate.clone(),
-                            handicap: o.handicap,
-                            canonical_offer_key: o.canonical_offer_key(),
-                            prev_decimal: Some(prev_dec),
-                            new_decimal: o.price_decimal,
-                            new_american: o.price_american,
-                            prev_limit_usd: prev_lim,
-                            new_limit_usd: o.limit_usd,
-                            limit_raised_odds_shortened: limit_steam,
-                            observed_at_ms: o.observed_at_ms,
-                        };
+                        let delta = make_delta(o, self.next_seq, key, Some(prev_dec), prev_lim, limit_steam);
                         self.recent_deltas.push_front(delta.clone());
                         if self.recent_deltas.len() > 200 {
                             self.recent_deltas.pop_back();
@@ -415,8 +480,16 @@ impl DeltaTracker {
                 let ev_idx = self.intern_event(o);
                 let fam_arc = self.intern(&o.canonical_market_family);
                 let per_arc = self.intern(&o.period);
+                let known = if emit_opens { self.known_contracts.remove(&key) } else { None };
+                let moved = known.map_or(false, |k| (o.price_decimal - k.d as f64).abs() > 1e-4);
                 let mut ticks = Vec::with_capacity(1);
-                ticks.push(tick);
+                if let Some(k) = known {
+                    ticks.push(StoredTick { t: k.t.min(tick.t), a: k.a, d: k.d, lim: None, ..tick });
+                }
+                if known.is_none() || moved {
+                    ticks.push(tick);
+                }
+                self.stored_ticks += ticks.len();
                 self.series_by_key.insert(
                     key,
                     CompactContractSeries {
@@ -432,47 +505,46 @@ impl DeltaTracker {
                         ticks,
                     },
                 );
-                if emit_opens {
-                    self.next_seq += 1;
-                    opens.push(PriceDelta {
-                        seq: self.next_seq,
-                        book: o.book.clone(),
-                        sport: o.sport.clone(),
-                        league: o.league.clone(),
-                        event_id: o.event_id_raw.clone(),
-                        event_name: o.event_name.clone(),
-                        market_id: o.market_id_raw.clone(),
-                        market_family: o.canonical_market_family.clone(),
-                        period: o.period.clone(),
-                        selection_id: o.selection_id_raw.clone(),
-                        selection_raw: o.selection_raw.clone(),
-                        subject: o.subject.clone(),
-                        predicate: o.canonical_predicate.clone(),
-                        handicap: o.handicap,
-                        canonical_offer_key: o.canonical_offer_key(),
-                        prev_decimal: None,
-                        new_decimal: o.price_decimal,
-                        new_american: o.price_american,
-                        prev_limit_usd: None,
-                        new_limit_usd: o.limit_usd,
-                        limit_raised_odds_shortened: false,
-                        observed_at_ms: o.observed_at_ms,
-                    });
+                match known {
+                    Some(k) if moved => {
+                        self.next_seq += 1;
+                        self.moves_while_down += 1;
+                        self.total_price_deltas += 1;
+                        *self.deltas_by_book.entry(o.book.clone()).or_insert(0) += 1;
+                        changed.push(make_delta(o, self.next_seq, key, Some(k.d as f64), None, false));
+                    }
+                    Some(_) => self.opens_already_archived += 1,
+                    None if emit_opens => {
+                        self.next_seq += 1;
+                        self.opens_spooled += 1;
+                        opens.push((self.next_seq, idx as u32));
+                    }
+                    None => {}
                 }
             }
         }
 
+        if self.first_ingest_ms == 0 {
+            self.first_ingest_ms = latest_ms;
+        }
         self.ingest_calls += 1;
         // Periodically prune expired contracts (>6h unseen; already flushed to Hub Parquet archive)
         if self.ingest_calls % 500 == 0 && latest_ms > STALE_CONTRACT_TTL_MS {
             let cutoff = latest_ms - STALE_CONTRACT_TTL_MS;
             self.series_by_key.retain(|_, s| s.last_seen_ms >= cutoff);
+            self.stored_ticks = self.series_by_key.values().map(|s| s.ticks.len()).sum();
+            if !self.known_contracts.is_empty() && latest_ms - self.first_ingest_ms > KNOWN_CONTRACTS_KEEP_MS {
+                self.known_contracts = HashMap::new(); // leftovers: contracts that never came back
+            }
         }
 
         if !changed.is_empty() {
             self.total_deltas_emitted += changed.len();
-            if let Ok(gz) = compress_deltas_gzip(&changed) {
-                self.total_compressed_delta_bytes += gz.len();
+            if !emit_opens {
+                // Only the --soak report reads this size; the daemon skips the JSON + gzip work.
+                if let Ok(gz) = compress_deltas_gzip(&changed) {
+                    self.total_compressed_delta_bytes += gz.len();
+                }
             }
         }
         (changed, opens)
@@ -483,7 +555,7 @@ impl DeltaTracker {
     }
 
     pub fn total_stored_ticks(&self) -> usize {
-        self.series_by_key.values().map(|s| s.ticks.len()).sum()
+        self.stored_ticks
     }
 
     fn materialize_view(&self, s: &CompactContractSeries) -> ContractSeriesView {
@@ -609,6 +681,41 @@ impl DeltaTracker {
     }
 }
 
+fn make_delta(
+    o: &CanonicalOffer,
+    seq: u64,
+    key: u64,
+    prev_decimal: Option<f64>,
+    prev_limit_usd: Option<f64>,
+    limit_steam: bool,
+) -> PriceDelta {
+    PriceDelta {
+        seq,
+        book: o.book.clone(),
+        sport: o.sport.clone(),
+        league: o.league.clone(),
+        event_id: o.event_id_raw.clone(),
+        event_name: o.event_name.clone(),
+        market_id: o.market_id_raw.clone(),
+        market_family: o.canonical_market_family.clone(),
+        period: o.period.clone(),
+        selection_id: o.selection_id_raw.clone(),
+        selection_raw: o.selection_raw.clone(),
+        subject: o.subject.clone(),
+        predicate: o.canonical_predicate.clone(),
+        handicap: o.handicap,
+        canonical_offer_key: o.canonical_offer_key(),
+        prev_decimal,
+        new_decimal: o.price_decimal,
+        new_american: o.price_american,
+        prev_limit_usd,
+        new_limit_usd: o.limit_usd,
+        limit_raised_odds_shortened: limit_steam,
+        observed_at_ms: o.observed_at_ms,
+        k: key as i64,
+    }
+}
+
 pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
     let prev_am = d.prev_decimal.and_then(|dec| {
         if dec >= 2.0 {
@@ -636,6 +743,7 @@ pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
         handicap: d.handicap,
         prev_decimal: d.prev_decimal,
         prev_american: prev_am,
+        k: d.k,
         tick: StoredTick {
             t: d.observed_at_ms,
             a: d.new_american,
@@ -765,8 +873,7 @@ mod tests {
         let (d0, opens0) = tr.ingest_with_opens(&[o.clone()]);
         assert!(d0.is_empty());
         assert_eq!(opens0.len(), 1);
-        assert_eq!(opens0[0].seq, 1);
-        assert!(opens0[0].prev_decimal.is_none());
+        assert_eq!(opens0[0], (1, 0));
         let mut o2 = o.clone();
         o2.price_decimal = 1.11;
         o2.observed_at_ms = 2_000;
@@ -783,5 +890,53 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].book, "betrivers_az");
         assert_eq!(found[0].ticks.len(), 2);
+    }
+
+    #[test]
+    fn restart_does_not_respool_opens_archived_today_and_reports_moves_made_while_down() {
+        let mut first = DeltaTracker::default();
+        let a = sample_offer(1.95, None, 1_000);
+        let mut b = sample_offer(2.10, None, 1_000);
+        b.selection_id_raw = "sel_b".to_string();
+        let (_, opens) = first.ingest_with_opens(&[a.clone(), b.clone()]);
+        assert_eq!(opens, vec![(1, 0), (2, 1)]);
+
+        // What the archiver hands back: both contracts, same key as in the spooled line.
+        let mut bin: Vec<u8> = Vec::new();
+        for o in [&a, &b] {
+            let line: serde_json::Value = serde_json::from_str(&open_frame_json(o, 1).unwrap()).unwrap();
+            assert!(line.get("prev_decimal").is_none());
+            bin.extend(line["k"].as_i64().unwrap().to_le_bytes());
+            bin.extend(line["tick"]["t"].as_i64().unwrap().to_le_bytes());
+            bin.extend((line["tick"]["d"].as_f64().unwrap() as f32).to_le_bytes());
+            bin.extend((-110i32).to_le_bytes());
+        }
+        bin.push(7); // truncated tail
+        let mut tr = DeltaTracker { known_contracts: parse_known_contracts(&bin), ..Default::default() };
+        assert_eq!(tr.known_contracts.len(), 2);
+
+        let a2 = sample_offer(1.95, None, 90_000);
+        let mut b2 = b.clone();
+        b2.price_decimal = 2.30;
+        b2.observed_at_ms = 90_000;
+        let mut c = sample_offer(1.50, None, 90_000);
+        c.selection_id_raw = "sel_c".to_string();
+        let (moves, opens) = tr.ingest_with_opens(&[a2, b2, c]);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].selection_id, "sel_b");
+        assert!((moves[0].prev_decimal.unwrap() - 2.10).abs() < 1e-4);
+        assert_eq!(moves[0].seq, 1);
+        assert_eq!(opens, vec![(2, 2)]); // only the contract nobody archived yet; seq stays contiguous
+        assert_eq!((tr.opens_already_archived, tr.moves_while_down, tr.opens_spooled), (1, 1, 1));
+        assert!(tr.known_contracts.is_empty());
+        assert_eq!(tr.total_stored_ticks(), 4);
+        let q = |sid: &str| SeriesQuery {
+            market_id: Some("m1".to_string()),
+            selection_id: Some(sid.to_string()),
+            ..Default::default()
+        };
+        // The unchanged contract keeps its original time instead of looking opened at the restart.
+        assert_eq!(tr.query_series(&q("sel_a"))[0].ticks.iter().map(|t| t.t).collect::<Vec<_>>(), vec![1_000]);
+        assert_eq!(tr.query_series(&q("sel_b"))[0].ticks.iter().map(|t| t.t).collect::<Vec<_>>(), vec![1_000, 90_000]);
     }
 }
