@@ -1,4 +1,6 @@
+mod alloc_tune;
 mod delta;
+mod delta_spool;
 mod engines;
 mod explorer_server;
 mod explorer_ui;
@@ -8,6 +10,7 @@ mod rosetta;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,10 +18,11 @@ use chrono::Utc;
 use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-use crate::delta::{delta_to_stream_frame, BookHeartbeat, DeltaTracker};
+use crate::delta::{delta_to_stream_frame, BookHeartbeat, DeltaTracker, PriceDelta};
+use crate::delta_spool::{DeltaSpool, SpoolLine};
 use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
-use crate::hub_push::{send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher};
+use crate::hub_push::{canonical_hub_bookmaker, send_hub_batch_with_ack, HubPushConfig, HubVenuePublisher};
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betconstruct::{scrape_betconstruct_site, BETCONSTRUCT_VERIFIED_SITES},
@@ -675,25 +679,41 @@ async fn run_cloud_actor_daemon() {
     );
 
     let client = build_http2_client();
+    let arena_max = alloc_tune::configure_from_env();
     let tracker = Arc::new(Mutex::new(DeltaTracker::default()));
     let store = Arc::new(Mutex::new(LiveFleetStore::default()));
-    let (telemetry_tx, _) = tokio::sync::broadcast::channel::<String>(4096);
+    // Live view bus only (WebSocket tape); the archive is fed by the lossless spool below.
+    let (telemetry_tx, _) = tokio::sync::broadcast::channel::<String>(16384);
+    let spool = DeltaSpool::from_env();
+    println!(
+        "[abet-scraper-fleet] malloc_arena_max={arena_max} delta_spool={}",
+        spool.as_ref().map(|s| s.dir.display().to_string()).unwrap_or_else(|| "off".to_string())
+    );
+    let trim_secs = alloc_tune::trim_interval_secs();
+    if trim_secs > 0 {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(trim_secs)).await;
+                let _ = tokio::task::spawn_blocking(alloc_tune::trim).await;
+            }
+        });
+    }
     let started_at = Instant::now();
     let fanduel_deep_events: usize = std::env::var("FANDUEL_DEEP_EVENTS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(14);
 
-    // Non-blocking per-book Hub publisher helper: Space #1 Hub WAL-ACK HTTP pushes NEVER
-    // stall a fast scraper actor or its live WebSocket telemetry stream!
-    let spawn_hub_pusher = |client: reqwest::Client, cfg: Arc<HubPushConfig>| -> tokio::sync::watch::Sender<Option<(String, Vec<rosetta::CanonicalOffer>, bool)>> {
-        let (tx, mut rx) = tokio::sync::watch::channel::<Option<(String, Vec<rosetta::CanonicalOffer>, bool)>>(None);
+    // Non-blocking per-book Hub publisher: Space #1 WAL-ACK pushes never stall a scraper actor.
+    // The slot carries the SAME `Arc` the store holds, so no extra copy of the offers exists.
+    let spawn_hub_pusher = |client: reqwest::Client, cfg: Arc<HubPushConfig>| -> tokio::sync::watch::Sender<HubSlot> {
+        let (tx, mut rx) = tokio::sync::watch::channel::<HubSlot>(None);
         tokio::spawn(async move {
             let mut pub_state = HubVenuePublisher::default();
             while rx.changed().await.is_ok() {
                 let latest = rx.borrow_and_update().clone();
                 if let Some((bk, offers, sweep_ok)) = latest {
-                    if let Some(batch) = pub_state.prepare_batch(&bk, &offers, sweep_ok) {
+                    if let Some(batch) = pub_state.prepare_batch(&bk, offers.as_slice(), sweep_ok) {
                         if cfg.is_allowed(&bk, &batch.bookmaker) {
                             if send_hub_batch_with_ack(&client, &cfg, &batch).await.is_ok() {
                                 pub_state.commit_ack(batch);
@@ -712,48 +732,19 @@ async fn run_cloud_actor_daemon() {
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
-                let hub_tx = hub_cfg.as_ref().map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
+                // Only books the Hub accepts get a publisher (Altenar / BetConstruct / OpenBet brands do not).
+                let hub_tx = hub_cfg
+                    .as_ref()
+                    .filter(|cfg| hub_book_allowed(cfg, $slug))
+                    .map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
                 let ttx = telemetry_tx.clone();
+                let sp = spool.clone();
                 tokio::spawn(async move {
                     loop {
                         let res = $call.await;
-                        let deltas = tr.lock().unwrap().ingest(&res.offers);
-                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
-                        let bk = res.telemetry.book.clone();
-                        let offers_len = res.offers.len();
                         let cycle_ms = res.telemetry.cycle_ms;
-                        let errors_cnt = res.telemetry.errors_count;
-                        if let Some(ref tx) = hub_tx {
-                            let _ = tx.send(Some((bk.clone(), res.offers.clone(), sweep_ok)));
-                        }
-                        let cyc_num = {
-                            let mut s = st.lock().unwrap();
-                            let entry = s.cycles_by_book.entry(bk.clone()).or_insert(0);
-                            *entry += 1;
-                            let n = *entry;
-                            s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                            s.offers_by_book.insert(bk.clone(), res.offers);
-                            n
-                        };
-                        if ttx.receiver_count() > 0 {
-                            for d in &deltas {
-                                if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
-                                    let _ = ttx.send(line);
-                                }
-                            }
-                            let hb = BookHeartbeat {
-                                kind: "heartbeat",
-                                book: bk.clone(),
-                                ts_ms: Utc::now().timestamp_millis(),
-                                cycles: cyc_num,
-                                offers: offers_len,
-                                cycle_ms,
-                                errors: errors_cnt,
-                            };
-                            if let Ok(line) = serde_json::to_string(&hb) {
-                                let _ = ttx.send(line);
-                            }
-                        }
+                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+                        finish_book_cycle(res, &tr, &st, hub_tx.as_ref(), &ttx, sp.as_ref());
                         // Prevent 100%-CPU busy spin-loops on env-gated or instant-empty actors
                         if !sweep_ok && cycle_ms < 50.0 {
                             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -772,48 +763,16 @@ async fn run_cloud_actor_daemon() {
                 let $c_ident = client.clone();
                 let tr = tracker.clone();
                 let st = store.clone();
-                let hub_tx = hub_cfg.as_ref().map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
+                let hub_tx = hub_cfg
+                    .as_ref()
+                    .filter(|cfg| hub_book_allowed(cfg, $slug))
+                    .map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
                 let ttx = telemetry_tx.clone();
+                let sp = spool.clone();
                 tokio::spawn(async move {
                     loop {
                         let res = $call.await;
-                        let deltas = tr.lock().unwrap().ingest(&res.offers);
-                        let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
-                        let bk = res.telemetry.book.clone();
-                        let offers_len = res.offers.len();
-                        let cycle_ms = res.telemetry.cycle_ms;
-                        let errors_cnt = res.telemetry.errors_count;
-                        if let Some(ref tx) = hub_tx {
-                            let _ = tx.send(Some((bk.clone(), res.offers.clone(), sweep_ok)));
-                        }
-                        let cyc_num = {
-                            let mut s = st.lock().unwrap();
-                            let entry = s.cycles_by_book.entry(bk.clone()).or_insert(0);
-                            *entry += 1;
-                            let n = *entry;
-                            s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                            s.offers_by_book.insert(bk.clone(), res.offers);
-                            n
-                        };
-                        if ttx.receiver_count() > 0 {
-                            for d in &deltas {
-                                if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
-                                    let _ = ttx.send(line);
-                                }
-                            }
-                            let hb = BookHeartbeat {
-                                kind: "heartbeat",
-                                book: bk.clone(),
-                                ts_ms: Utc::now().timestamp_millis(),
-                                cycles: cyc_num,
-                                offers: offers_len,
-                                cycle_ms,
-                                errors: errors_cnt,
-                            };
-                            if let Ok(line) = serde_json::to_string(&hb) {
-                                let _ = ttx.send(line);
-                            }
-                        }
+                        finish_book_cycle(res, &tr, &st, hub_tx.as_ref(), &ttx, sp.as_ref());
                         tokio::time::sleep(Duration::from_secs($sleep_s)).await;
                     }
                 });
@@ -823,24 +782,21 @@ async fn run_cloud_actor_daemon() {
 
     // Dual-lane FanDuel:
     //  1. Fast Tier-0 board lane (all 19 leagues every ~1.5-2.5s -> continuous live ML/Spread/Total ticks!)
-    //  2. Deep all-tab event lane (top 14 live+upcoming events with full player/team/game/alt ladders!)
+    //  2. Deep all-tab event lane (top N live+upcoming events), paced per host, reusing the board lane's
+    //     event list; reported under `/health` `lanes["fanduel:deep"]`.
     spawn_actor!("fanduel", c, scrape_fanduel(&c, 0));
     if enabled_book("fanduel") && fanduel_deep_events > 0 {
         let c_deep = client.clone();
         let tr = tracker.clone();
+        let st = store.clone();
         let ttx = telemetry_tx.clone();
+        let sp = spool.clone();
         tokio::spawn(async move {
             loop {
                 let res = scrape_fanduel(&c_deep, fanduel_deep_events).await;
-                let deltas = tr.lock().unwrap().ingest(&res.offers);
-                if ttx.receiver_count() > 0 {
-                    for d in &deltas {
-                        if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
-                            let _ = ttx.send(line);
-                        }
-                    }
-                }
-                if res.offers.is_empty() && res.telemetry.cycle_ms < 50.0 {
+                let idle = res.offers.is_empty() && res.telemetry.cycle_ms < 50.0;
+                finish_lane_cycle("fanduel:deep", res, &tr, &st, &ttx, sp.as_ref());
+                if idle {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -876,17 +832,12 @@ async fn run_cloud_actor_daemon() {
         let c = client.clone();
         let tr = tracker.clone();
         let st = store.clone();
+        let ttx = telemetry_tx.clone();
+        let sp = spool.clone();
         tokio::spawn(async move {
             loop {
                 let res = scrape_prizepicks(&c, 1000).await;
-                let _ = tr.lock().unwrap().ingest(&res.offers);
-                {
-                    let mut s = st.lock().unwrap();
-                    let bk = res.telemetry.book.clone();
-                    *s.cycles_by_book.entry(bk.clone()).or_insert(0) += 1;
-                    s.telemetry_by_book.insert(bk.clone(), res.telemetry);
-                    s.offers_by_book.insert(bk, res.offers);
-                }
+                finish_book_cycle(res, &tr, &st, None, &ttx, sp.as_ref());
                 tokio::time::sleep(Duration::from_secs(35)).await;
             }
         });
@@ -928,5 +879,132 @@ async fn run_cloud_actor_daemon() {
         spawn_actor!(b.book_name, c, scrape_entain_cms(&c, &b));
     }
 
-    serve_explorer_http(port, started_at, current_rss_mib, tracker, store, telemetry_tx).await;
+    serve_explorer_http(port, started_at, current_rss_mib, tracker, store, telemetry_tx, spool).await;
+}
+
+/// Latest offers handed to a book's Hub publisher (same `Arc` as the store holds).
+type HubSlot = Option<(String, Arc<Vec<CanonicalOffer>>, bool)>;
+
+fn hub_book_allowed(cfg: &HubPushConfig, slug: &str) -> bool {
+    canonical_hub_bookmaker(slug).map_or(false, |bm| cfg.is_allowed(slug, bm))
+}
+
+/// Serializes each delta once; appends it to the lossless spool (when enabled) and the live bus.
+fn publish_deltas(
+    deltas: &[PriceDelta],
+    ttx: &tokio::sync::broadcast::Sender<String>,
+    spool: Option<&DeltaSpool>,
+) {
+    if deltas.is_empty() {
+        return;
+    }
+    let live = ttx.receiver_count() > 0;
+    if !live && spool.is_none() {
+        return;
+    }
+    let mut batch: Vec<SpoolLine> = Vec::with_capacity(if spool.is_some() { deltas.len() } else { 0 });
+    for d in deltas {
+        match serde_json::to_string(&delta_to_stream_frame(d)) {
+            Ok(line) => {
+                if spool.is_some() {
+                    if live {
+                        let _ = ttx.send(line.clone());
+                    }
+                    batch.push(SpoolLine { seq: d.seq, line });
+                } else if live {
+                    let _ = ttx.send(line);
+                }
+            }
+            Err(_) => {
+                if let Some(sp) = spool {
+                    sp.stats.lost_lines.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    if let Some(sp) = spool {
+        sp.send(batch);
+    }
+}
+
+/// One completed book cycle: ledger ingest, delta publish, Hub hand-off, store + rolling stats, heartbeat.
+fn finish_book_cycle(
+    res: BookCycleResult,
+    tr: &Mutex<DeltaTracker>,
+    st: &Mutex<LiveFleetStore>,
+    hub_tx: Option<&tokio::sync::watch::Sender<HubSlot>>,
+    ttx: &tokio::sync::broadcast::Sender<String>,
+    spool: Option<&DeltaSpool>,
+) {
+    let (deltas, book_deltas_total) = {
+        let mut t = tr.lock().unwrap();
+        let d = t.ingest(&res.offers);
+        let tot = t.deltas_by_book.get(&res.telemetry.book).copied().unwrap_or(0);
+        (d, tot)
+    };
+    publish_deltas(&deltas, ttx, spool);
+    let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
+    let bk = res.telemetry.book.clone();
+    let offers_len = res.offers.len();
+    let cycle_ms = res.telemetry.cycle_ms;
+    let errors_cnt = res.telemetry.errors_count;
+    let offers = Arc::new(res.offers);
+    if let Some(tx) = hub_tx {
+        let _ = tx.send(Some((bk.clone(), offers.clone(), sweep_ok)));
+    }
+    let now = Utc::now().timestamp_millis();
+    let (cyc_num, roll) = {
+        let mut s = st.lock().unwrap();
+        let n = {
+            let e = s.cycles_by_book.entry(bk.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let roll = {
+            let rs = s.book_stats.entry(bk.clone()).or_default();
+            rs.record(now, deltas.len() as u64, errors_cnt as u64, offers_len);
+            rs.clone()
+        };
+        s.telemetry_by_book.insert(bk.clone(), res.telemetry);
+        s.offers_by_book.insert(bk.clone(), offers);
+        (n, roll)
+    };
+    if ttx.receiver_count() > 0 {
+        let hb = BookHeartbeat {
+            kind: "heartbeat",
+            book: bk,
+            ts_ms: now,
+            cycles: cyc_num,
+            offers: offers_len,
+            cycle_ms,
+            errors: errors_cnt,
+            deltas_total: book_deltas_total,
+            cycles_per_min: roll.cycles_per_min(),
+            deltas_per_min: roll.deltas_per_min(),
+            errors_total: roll.errors_total,
+        };
+        if let Ok(line) = serde_json::to_string(&hb) {
+            let _ = ttx.send(line);
+        }
+    }
+}
+
+/// A secondary lane cycle (feeds the ledger and spool; its offers are not the book's board snapshot).
+fn finish_lane_cycle(
+    lane: &str,
+    res: BookCycleResult,
+    tr: &Mutex<DeltaTracker>,
+    st: &Mutex<LiveFleetStore>,
+    ttx: &tokio::sync::broadcast::Sender<String>,
+    spool: Option<&DeltaSpool>,
+) {
+    let deltas = tr.lock().unwrap().ingest(&res.offers);
+    publish_deltas(&deltas, ttx, spool);
+    let now = Utc::now().timestamp_millis();
+    let mut s = st.lock().unwrap();
+    s.lane_stats
+        .entry(lane.to_string())
+        .or_default()
+        .record(now, deltas.len() as u64, res.telemetry.errors_count as u64, res.offers.len());
+    s.lane_telemetry.insert(lane.to_string(), res.telemetry);
 }

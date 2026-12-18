@@ -74,7 +74,7 @@ pub struct ReconcileReport {
     pub accounting_100pct_verified: bool,
 }
 
-pub fn reconcile_books(offers_by_book: &BTreeMap<String, Vec<CanonicalOffer>>) -> ReconcileReport {
+pub fn reconcile_books<V: AsRef<Vec<CanonicalOffer>>>(offers_by_book: &BTreeMap<String, V>) -> ReconcileReport {
     let books: Vec<String> = offers_by_book.keys().cloned().collect();
     let mut by_exact: HashMap<String, Vec<&CanonicalOffer>> = HashMap::new();
     let mut by_rule_agn: HashMap<String, HashSet<&str>> = HashMap::new();
@@ -84,7 +84,7 @@ pub fn reconcile_books(offers_by_book: &BTreeMap<String, Vec<CanonicalOffer>>) -
 
     for (b, offs) in offers_by_book {
         let ev_set = events_by_book.entry(b.as_str()).or_default();
-        for o in offs {
+        for o in offs.as_ref() {
             families.insert(o.canonical_market_family.clone());
             ev_set.insert(o.canonical_event_key.as_str());
             by_exact.entry(o.canonical_offer_key()).or_default().push(o);
@@ -104,7 +104,7 @@ pub fn reconcile_books(offers_by_book: &BTreeMap<String, Vec<CanonicalOffer>>) -
     for (b, offs) in offers_by_book {
         let tot = book_totals.entry(b.clone()).or_default();
         let row_map = matrix.entry(b.clone()).or_default();
-        for o in offs {
+        for o in offs.as_ref() {
             let ek = o.canonical_offer_key();
             let rk = o.rule_agnostic_key();
             let nk = o.near_miss_bucket_key();
