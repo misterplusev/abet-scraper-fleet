@@ -88,8 +88,12 @@ pub struct ContractSeriesView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PriceDelta {
+    /// Global monotonic delta sequence (1, 2, 3, ...): `seq == total_deltas_emitted` for the last delta,
+    /// so a persisted archive can prove zero gaps by checking the seq range is contiguous.
+    pub seq: u64,
     pub book: String,
     pub sport: String,
+    pub league: String,
     pub event_id: String,
     pub event_name: String,
     pub market_id: String,
@@ -119,13 +123,23 @@ pub struct BookHeartbeat {
     pub offers: usize,
     pub cycle_ms: f64,
     pub errors: usize,
+    /// Cumulative deltas emitted by this book since process start.
+    pub deltas_total: u64,
+    /// Rolling completed cycles per minute (last <=30 cycles).
+    pub cycles_per_min: f64,
+    /// Rolling deltas per minute (last <=30 cycles).
+    pub deltas_per_min: f64,
+    /// Cumulative scrape errors since process start.
+    pub errors_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamTickFrame {
     pub kind: &'static str,
+    pub seq: u64,
     pub book: String,
     pub sport: String,
+    pub league: String,
     pub event_id: String,
     pub event_name: String,
     pub market_id: String,
@@ -219,6 +233,13 @@ pub struct DeltaTracker {
     pub recent_deltas: VecDeque<PriceDelta>,
     pub recent_deltas_by_book: HashMap<String, VecDeque<PriceDelta>>,
     pub recent_steam: VecDeque<PriceDelta>,
+    /// Cumulative deltas emitted per book (same units as `total_deltas_emitted`).
+    pub deltas_by_book: HashMap<String, u64>,
+    /// Observations older than the newest stored tick of the same contract (e.g. FanDuel's deep lane
+    /// ingesting a page fetched before the Tier-0 lane's newer price). Skipped: they would store ticks
+    /// out of time order and emit a fake revert delta. Counted so the skip is never silent.
+    pub stale_out_of_order_skipped: u64,
+    next_seq: u64,
     ingest_calls: u64,
 }
 
@@ -280,8 +301,17 @@ impl DeltaTracker {
                 .or_insert(o.observed_at_ms);
 
             if let Some(series) = self.series_by_key.get_mut(&key) {
-                series.last_seen_ms = o.observed_at_ms;
                 let prev = series.ticks.last().copied();
+                if let Some(prev_tick) = prev {
+                    if o.observed_at_ms < prev_tick.t {
+                        // Older than what we already store for this contract: a slower lane's page.
+                        self.stale_out_of_order_skipped += 1;
+                        continue;
+                    }
+                }
+                if o.observed_at_ms > series.last_seen_ms {
+                    series.last_seen_ms = o.observed_at_ms;
+                }
                 if let Some(prev_tick) = prev {
                     let prev_dec = prev_tick.d as f64;
                     let prev_lim = prev_tick.lim.map(|v| v as f64);
@@ -317,9 +347,13 @@ impl DeltaTracker {
                         if limit_steam {
                             self.total_limit_raise_steam_signals += 1;
                         }
+                        self.next_seq += 1;
+                        *self.deltas_by_book.entry(o.book.clone()).or_insert(0) += 1;
                         let delta = PriceDelta {
+                            seq: self.next_seq,
                             book: o.book.clone(),
                             sport: o.sport.clone(),
+                            league: o.league.clone(),
                             event_id: o.event_id_raw.clone(),
                             event_name: o.event_name.clone(),
                             market_id: o.market_id_raw.clone(),
@@ -395,6 +429,10 @@ impl DeltaTracker {
             }
         }
         changed
+    }
+
+    pub fn events_len(&self) -> usize {
+        self.events.len()
     }
 
     pub fn total_stored_ticks(&self) -> usize {
@@ -536,8 +574,10 @@ pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
     });
     StreamTickFrame {
         kind: "tick",
+        seq: d.seq,
         book: d.book.clone(),
         sport: d.sport.clone(),
+        league: d.league.clone(),
         event_id: d.event_id.clone(),
         event_name: d.event_name.clone(),
         market_id: d.market_id.clone(),
@@ -634,5 +674,39 @@ mod tests {
         });
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].ticks.len(), 2);
+    }
+
+    #[test]
+    fn older_lane_observation_never_stores_out_of_order_or_fake_revert() {
+        let mut tr = DeltaTracker::default();
+        assert!(tr.ingest(&[sample_offer(1.30, None, 1_000)]).is_empty());
+        // Fast lane at t=3000 moves the price -> one real delta, seq 1.
+        let d1 = tr.ingest(&[sample_offer(1.33, None, 3_000)]);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].seq, 1);
+        assert_eq!(d1[0].league, "NFL");
+        // Slow lane delivers a page observed at t=2000 with the OLD price -> skipped, no revert delta.
+        assert!(tr.ingest(&[sample_offer(1.30, None, 2_000)]).is_empty());
+        assert_eq!(tr.stale_out_of_order_skipped, 1);
+        // Equal timestamp is not stale.
+        assert!(tr.ingest(&[sample_offer(1.33, None, 3_000)]).is_empty());
+        // Next real move gets seq 2; per-book counter matches the global counter.
+        let d2 = tr.ingest(&[sample_offer(1.40, None, 4_000)]);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].seq, 2);
+        assert_eq!(tr.total_deltas_emitted, 2);
+        assert_eq!(tr.deltas_by_book.get("matchbook").copied(), Some(2));
+        let s = tr.query_series(&SeriesQuery {
+            book: Some("matchbook".to_string()),
+            market_id: Some("m1".to_string()),
+            selection_id: Some("sel_a".to_string()),
+            ..Default::default()
+        });
+        let ts: Vec<i64> = s[0].ticks.iter().map(|t| t.t).collect();
+        assert_eq!(ts, vec![1_000, 3_000, 4_000]);
+        assert_eq!(s[0].last_seen_ms, 4_000);
+        let frame = delta_to_stream_frame(&d2[0]);
+        assert_eq!(frame.seq, 2);
+        assert_eq!(frame.league, "NFL");
     }
 }
