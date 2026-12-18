@@ -22,6 +22,8 @@ pub enum Lane {
 const MAX_INTERVAL_MS: f64 = 1_500.0;
 const START_INTERVAL_MS: f64 = 350.0;
 const MAX_COOLDOWN_S: u64 = 600;
+const REFUSED_LIMIT: u32 = 40;
+const MAX_REFUSED_S: u64 = 3_600;
 
 #[derive(Debug)]
 struct GateState {
@@ -30,6 +32,7 @@ struct GateState {
     interval_ms: f64,
     floor_ms: f64,
     consecutive_blocks: u32,
+    refused_in_a_row: u32,
     ok_streak: u32,
     priority_waiting: usize,
     requests: u64,
@@ -68,6 +71,7 @@ impl KambiGate {
                 interval_ms: START_INTERVAL_MS.max(floor_ms),
                 floor_ms,
                 consecutive_blocks: 0,
+                refused_in_a_row: 0,
                 ok_streak: 0,
                 priority_waiting: 0,
                 requests: 0,
@@ -134,11 +138,34 @@ impl KambiGate {
     pub fn on_ok(&self) {
         let mut g = self.lock();
         g.consecutive_blocks = 0;
+        g.refused_in_a_row = 0;
         g.ok_streak += 1;
         if g.ok_streak >= 100 {
             g.ok_streak = 0;
             g.interval_ms = (g.interval_ms * 0.9).max(g.floor_ms);
         }
+    }
+
+    /// HTTP 401/403/410 without usable content. One skin or page can be closed on its own, so nothing happens until
+    /// `REFUSED_LIMIT` in a row with no success in between; then Kambi is refusing us, and everything stops for
+    /// 5 min, doubling to 60 min. It is not worked around: one request per pause shows when it is over.
+    pub fn on_refused(&self, status: u16) {
+        self.refused_at(status, Instant::now());
+    }
+
+    fn refused_at(&self, status: u16, now: Instant) {
+        let mut g = self.lock();
+        g.refused_in_a_row += 1;
+        if g.refused_in_a_row < REFUSED_LIMIT || g.cooldown_until.map_or(false, |u| now < u) {
+            return;
+        }
+        let secs = (300u64 << (g.refused_in_a_row - REFUSED_LIMIT).min(4)).min(MAX_REFUSED_S);
+        g.cooldown_until = Some(now + Duration::from_secs(secs));
+        g.last_block = format!(
+            "{} HTTP {status} on {} requests in a row, paused {secs} s",
+            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            g.refused_in_a_row
+        );
     }
 
     /// HTTP 429/503. Requests already in flight when the first block lands count as the same block.
@@ -176,6 +203,7 @@ impl KambiGate {
             "floor_ms": g.floor_ms,
             "requests": g.requests,
             "blocks": g.blocks,
+            "refused_in_a_row": g.refused_in_a_row,
             "cooldown_left_s": left,
             "last_block": g.last_block,
         })
@@ -230,6 +258,28 @@ mod tests {
         g.block_at(429, Some(5_000), t2);
         assert_eq!(g.try_slot(Lane::Priority, t2), Slot::Cooldown(Duration::from_secs(600)));
         assert_eq!(g.lock().blocks, 4);
+    }
+
+    #[test]
+    fn steady_refusals_pause_everything_but_single_closed_skins_do_not() {
+        let g = KambiGate::new(150.0);
+        let t0 = Instant::now() + Duration::from_secs(1);
+        for _ in 0..500 {
+            g.refused_at(410, t0);
+            g.on_ok(); // another skin works
+        }
+        assert_eq!(g.try_slot(Lane::Secondary, t0), Slot::Go);
+        for _ in 0..REFUSED_LIMIT {
+            g.refused_at(410, t0);
+        }
+        assert_eq!(g.try_slot(Lane::Priority, t0), Slot::Cooldown(Duration::from_secs(300)));
+        // One more refusal after the pause doubles it; one success ends it.
+        let t1 = t0 + Duration::from_secs(300);
+        assert_ne!(g.try_slot(Lane::Priority, t1), Slot::Cooldown(Duration::from_secs(300)));
+        g.refused_at(410, t1);
+        assert_eq!(g.try_slot(Lane::Priority, t1), Slot::Cooldown(Duration::from_secs(600)));
+        g.on_ok();
+        assert_eq!(g.lock().refused_in_a_row, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Book #1 Modular Async HTTP/2 Rust Engine: FanDuel (ALL 14 Sports + Dynamic ALL-TAB Deep Crawl).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,10 @@ fn fd_deep_sem() -> &'static tokio::sync::Semaphore {
         tokio::sync::Semaphore::new(n)
     })
 }
+
+/// Board pages FanDuel answered with 404 (a league page out of season) and when to ask again (ms).
+static FD_ABSENT_PAGES: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+const FD_ABSENT_RECHECK_MS: i64 = 600_000;
 
 /// Tier-0 board GET. All ~22 board pages share one HTTP/2 connection, so one dropped connection fails them
 /// all at once (seen as "21 errors" cycles); such a page is fetched once more on a fresh connection.
@@ -373,11 +377,23 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
     if cached_matchups.is_some() {
         fd_pages.clear();
     }
+    {
+        let g = FD_ABSENT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        fd_pages.retain(|(url, _)| g.get(url).map_or(true, |until| observed_ms >= *until));
+    }
     let sport_results: Vec<_> = stream::iter(fd_pages)
         .map(|(url, sp)| {
             let client = client.clone();
             async move {
-                let bytes = fd_board_get(&client, &url).await?;
+                let bytes = match fd_board_get(&client, &url).await {
+                    // The page does not exist right now: not a failure, and not asked for again for 10 minutes.
+                    Err(e) if e == "HTTP 404" => {
+                        let mut g = FD_ABSENT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+                        g.insert(url.clone(), observed_ms + FD_ABSENT_RECHECK_MS);
+                        return Ok((sp, Vec::new(), Vec::new(), 0));
+                    }
+                    other => other?,
+                };
                 let raw_len = bytes.len();
                 let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("json: {e}"))?;
                 let att = val.get("attachments").cloned().unwrap_or(Value::Null);
