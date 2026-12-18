@@ -26,7 +26,7 @@ use crate::hub_push::{canonical_hub_bookmaker, send_hub_batch_with_ack, HubPushC
 use crate::engines::{
     altenar::{scrape_altenar_brand, ALTENAR_VERIFIED_BRANDS},
     betconstruct::{scrape_betconstruct_site, BETCONSTRUCT_VERIFIED_SITES},
-    betmgm::scrape_betmgm,
+    betmgm::{scrape_betmgm_board, scrape_betmgm_deep},
     betonline::scrape_betonline,
     betopenly::scrape_betopenly,
     betr_au::scrape_betr_au,
@@ -717,6 +717,9 @@ async fn run_cloud_actor_daemon() {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(3);
+    let betmgm_deep_enabled: bool = std::env::var("BETMGM_DEEP_COMPS")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(true);
 
     // Non-blocking per-book Hub publisher: Space #1 WAL-ACK pushes never stall a scraper actor.
     // The slot carries the SAME `Arc` the store holds, so no extra copy of the offers exists.
@@ -861,7 +864,29 @@ async fn run_cloud_actor_daemon() {
         });
     }
     // Dedicated per-book Rust US-regulated modules (`reqwest + rustls` via budget-capped shared proxy cache; 60s check loop)
-    spawn_paced_actor!("betmgm", 60, c, scrape_betmgm(&c));
+    // BetMGM Direct Native (Entain/bwin CDS, wreq Chrome137) dual-lane:
+    //  1. Fast Tier-0 board lane: Filtered fixtures across all target competitions every ~3s
+    //  2. Deep all-markets lane: offerMapping=All for selected comps (props, alts, game props)
+    spawn_paced_actor!("betmgm", 3, c, scrape_betmgm_board(&c));
+    if enabled_book("betmgm") && betmgm_deep_enabled {
+        let c_deep = client.clone();
+        let tr = tracker.clone();
+        let st = store.clone();
+        let ttx = telemetry_tx.clone();
+        let sp = spool.clone();
+        tokio::spawn(async move {
+            loop {
+                let res = scrape_betmgm_deep(&c_deep, 0).await;
+                let idle = res.offers.is_empty();
+                finish_lane_cycle("betmgm:deep", res, &tr, &st, &ttx, sp.as_ref());
+                if idle {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }
+        });
+    }
     spawn_paced_actor!("hardrock", 60, c, scrape_hardrock(&c));
     spawn_paced_actor!("espnbet", 60, c, scrape_espnbet(&c));
     // Polite 35s cadence for PrizePicks partner-api (max-age=20 + RateLimit: 0 on bursts; isolated DFS never pushed to 2-way Hub)
