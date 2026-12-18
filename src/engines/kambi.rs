@@ -101,11 +101,12 @@ async fn kambi_get_json(client: &Client, url: &str, lane: Lane) -> Result<(usize
         // group.json can answer 410 with the full sport list in the body; that content is used as sent.
         let usable = status == 410 && serde_json::from_slice::<Value>(&bytes).map_or(false, |v| v.pointer("/group/groups").is_some());
         if !usable {
+            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).split_whitespace().collect::<Vec<_>>().join(" ");
+            let reply = format!("{} bytes: {head}", bytes.len());
             if matches!(status, 401 | 403 | 410) {
-                gate.on_refused(status);
+                gate.on_refused(status, &reply);
             }
-            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(60)]).chars().filter(|c| !c.is_control()).collect();
-            return Err(format!("HTTP {status} ({} bytes: {head})", bytes.len()));
+            return Err(format!("HTTP {status} ({reply})"));
         }
     }
     gate.on_ok();
@@ -442,6 +443,9 @@ pub async fn scrape_kambi_skin(
     let mut masked_geo = false;
     let fail = |errors: &mut usize, what: &str, e: &str| {
         *errors += 1;
+        if e.starts_with("kambi cooldown") {
+            return; // counted, but it must not hide the reply that caused the pause
+        }
         note_error(skin.book_name, &format!("{what}: {e}"));
     };
 
