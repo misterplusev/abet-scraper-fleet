@@ -246,6 +246,11 @@ fn writer_loop(
                         st.lost_lines.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                // Write-through per batch: `open/` on disk is always current, so a shutdown hook
+                // can upload the open segment too (restart loss ~ seconds, not a rotation period).
+                if seg.out.flush().is_err() {
+                    st.write_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         let rotate_now = disconnected || cur.as_ref().map_or(false, |s| s.opened.elapsed() >= rotate || s.lines >= 250_000);
