@@ -552,10 +552,20 @@ fn parse_doc_offers(
             let subject = subject_for(&family, &label, &mname, sel);
             let stat_family = family.strip_prefix("prop_").unwrap_or(family.as_str());
             let has_digit = label.chars().any(|c| c.is_ascii_digit());
-            let pred_in = if family.starts_with("prop_") && !has_digit {
-                format!("{label} {mname}")
+            let pred_label = if matches!(
+                family.as_str(),
+                "moneyline" | "moneyline_3way" | "spread" | "alt_spread"
+            ) && !label.eq_ignore_ascii_case("draw")
+                && !label.eq_ignore_ascii_case("tie")
+            {
+                expand_dk_team(&label)
             } else {
                 label.clone()
+            };
+            let pred_in = if family.starts_with("prop_") && !has_digit {
+                format!("{pred_label} {mname}")
+            } else {
+                pred_label
             };
             let (canonical_predicate, equiv_mode) =
                 parse_discrete_predicate(stat_family, &pred_in, handicap);

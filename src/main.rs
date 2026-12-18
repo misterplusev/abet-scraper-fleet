@@ -833,19 +833,15 @@ async fn run_cloud_actor_daemon() {
     if enabled_book("draftkings") && draftkings_deep_events > 0 {
         let c_deep = client.clone();
         let tr = tracker.clone();
+        let st = store.clone();
         let ttx = telemetry_tx.clone();
+        let sp = spool.clone();
         tokio::spawn(async move {
             loop {
                 let res = scrape_draftkings_deep(&c_deep, draftkings_deep_events).await;
-                let deltas = tr.lock().unwrap().ingest(&res.offers);
-                if ttx.receiver_count() > 0 {
-                    for d in &deltas {
-                        if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
-                            let _ = ttx.send(line);
-                        }
-                    }
-                }
-                if res.offers.is_empty() {
+                let idle = res.offers.is_empty();
+                finish_lane_cycle("draftkings:deep", res, &tr, &st, &ttx, sp.as_ref());
+                if idle {
                     tokio::time::sleep(Duration::from_secs(90)).await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(60)).await;
