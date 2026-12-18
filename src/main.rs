@@ -821,7 +821,33 @@ async fn run_cloud_actor_daemon() {
         }};
     }
 
-    spawn_actor!("fanduel", c, scrape_fanduel(&c, fanduel_deep_events));
+    // Dual-lane FanDuel:
+    //  1. Fast Tier-0 board lane (all 19 leagues every ~1.5-2.5s -> continuous live ML/Spread/Total ticks!)
+    //  2. Deep all-tab event lane (top 14 live+upcoming events with full player/team/game/alt ladders!)
+    spawn_actor!("fanduel", c, scrape_fanduel(&c, 0));
+    if enabled_book("fanduel") && fanduel_deep_events > 0 {
+        let c_deep = client.clone();
+        let tr = tracker.clone();
+        let ttx = telemetry_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let res = scrape_fanduel(&c_deep, fanduel_deep_events).await;
+                let deltas = tr.lock().unwrap().ingest(&res.offers);
+                if ttx.receiver_count() > 0 {
+                    for d in &deltas {
+                        if let Ok(line) = serde_json::to_string(&delta_to_stream_frame(d)) {
+                            let _ = ttx.send(line);
+                        }
+                    }
+                }
+                if res.offers.is_empty() && res.telemetry.cycle_ms < 50.0 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        });
+    }
     spawn_actor!("matchbook", c, scrape_matchbook(&c));
     spawn_actor!("kalshi", c, scrape_kalshi(&c));
     spawn_actor!("polymarket", c, scrape_polymarket(&c));

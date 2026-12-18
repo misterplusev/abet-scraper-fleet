@@ -217,6 +217,7 @@ pub struct DeltaTracker {
     pub total_limit_raise_steam_signals: usize,
     pub total_compressed_delta_bytes: usize,
     pub recent_deltas: VecDeque<PriceDelta>,
+    pub recent_deltas_by_book: HashMap<String, VecDeque<PriceDelta>>,
     pub recent_steam: VecDeque<PriceDelta>,
     ingest_calls: u64,
 }
@@ -341,6 +342,11 @@ impl DeltaTracker {
                         self.recent_deltas.push_front(delta.clone());
                         if self.recent_deltas.len() > 200 {
                             self.recent_deltas.pop_back();
+                        }
+                        let bk_q = self.recent_deltas_by_book.entry(delta.book.clone()).or_default();
+                        bk_q.push_front(delta.clone());
+                        if bk_q.len() > 120 {
+                            bk_q.pop_back();
                         }
                         if limit_steam {
                             self.recent_steam.push_front(delta.clone());

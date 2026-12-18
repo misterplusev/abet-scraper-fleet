@@ -207,13 +207,29 @@ pub async fn serve_explorer_http(
                     http_response("200 OK", "application/json", body.as_bytes())
                 }
                 "/api/steam" => {
+                    let params = parse_query_params(path);
+                    let bk_filter = params.get("book").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "*");
                     let body = {
                         let t = tr.lock().unwrap();
+                        let deltas: Vec<_> = match bk_filter.as_deref() {
+                            Some(bk) => {
+                                let mut out = Vec::new();
+                                for (k, q) in &t.recent_deltas_by_book {
+                                    if k == bk || k.starts_with(bk) {
+                                        out.extend(q.iter().cloned());
+                                    }
+                                }
+                                out.sort_by(|a, b| b.observed_at_ms.cmp(&a.observed_at_ms));
+                                out.truncate(120);
+                                out
+                            }
+                            None => t.recent_deltas.iter().cloned().collect(),
+                        };
                         serde_json::json!({
                             "total_deltas_emitted": t.total_deltas_emitted,
                             "total_limit_raise_steam_signals": t.total_limit_raise_steam_signals,
                             "recent_steam": t.recent_steam,
-                            "recent_deltas": t.recent_deltas,
+                            "recent_deltas": deltas,
                         })
                         .to_string()
                     };
