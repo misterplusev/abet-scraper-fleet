@@ -6,7 +6,8 @@
 //!
 //! The gate slows down instead of working around the limit:
 //!   - requests leave one at a time, at least `interval` apart, whatever the number of skins;
-//!   - `Lane::Priority` (betrivers_az, betrivers_pa, ballybet) always goes before `Lane::Secondary`;
+//!   - `Lane::Priority` (betrivers_az, betrivers_pa, ballybet) goes before `Lane::Secondary`, which keeps at least one
+//!     slot in four;
 //!   - HTTP 429/503 stops ALL Kambi requests for `Retry-After` or 30 s, 60 s, 120 s ... (max 600 s) and
 //!     widens `interval`; sustained success narrows it back to the floor.
 
@@ -22,12 +23,16 @@ pub enum Lane {
 const MAX_INTERVAL_MS: f64 = 1_500.0;
 const START_INTERVAL_MS: f64 = 350.0;
 const MAX_COOLDOWN_S: u64 = 600;
+/// While priority requests wait, the secondary lane still gets one slot in this many. Without it the priority skins,
+/// which always have something to ask, left nothing for the other 33 (0 finished cycles in 30 min, 2026-12-18).
+const SECONDARY_EVERY: u32 = 4;
 const REFUSED_LIMIT: u32 = 15;
 const MAX_REFUSED_S: u64 = 3_600;
 
 #[derive(Debug)]
 struct GateState {
     next_at: Instant,
+    secondary_turn_at: Instant,
     cooldown_until: Option<Instant>,
     interval_ms: f64,
     floor_ms: f64,
@@ -68,6 +73,7 @@ impl KambiGate {
         Self {
             inner: Mutex::new(GateState {
                 next_at: Instant::now(),
+                secondary_turn_at: Instant::now(),
                 cooldown_until: None,
                 interval_ms: START_INTERVAL_MS.max(floor_ms),
                 floor_ms,
@@ -98,10 +104,14 @@ impl KambiGate {
         if now < g.next_at {
             return Slot::Wait(g.next_at - now);
         }
-        if lane == Lane::Secondary && g.priority_waiting > 0 {
+        if lane == Lane::Secondary && g.priority_waiting > 0 && now < g.secondary_turn_at {
             return Slot::Wait(Duration::from_millis(25));
         }
-        g.next_at = now + Duration::from_micros((g.interval_ms * 1000.0) as u64);
+        let interval = Duration::from_micros((g.interval_ms * 1000.0) as u64);
+        g.next_at = now + interval;
+        if lane == Lane::Secondary {
+            g.secondary_turn_at = now + interval * SECONDARY_EVERY;
+        }
         g.requests += 1;
         Slot::Go
     }
@@ -255,6 +265,23 @@ mod tests {
         g.lock().priority_waiting = 1;
         assert_eq!(g.try_slot(Lane::Secondary, t1), Slot::Wait(Duration::from_millis(25)));
         assert_eq!(g.try_slot(Lane::Priority, t1), Slot::Go);
+    }
+
+    #[test]
+    fn endless_priority_demand_leaves_the_secondary_lane_one_slot_in_four() {
+        let g = KambiGate::new(150.0);
+        g.lock().priority_waiting = 9; // the priority skins never run out of requests
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let (mut pri, mut sec) = (0, 0);
+        for i in 0..400u32 {
+            let now = t0 + Duration::from_millis(350) * i;
+            if g.try_slot(Lane::Secondary, now) == Slot::Go {
+                sec += 1;
+            } else if g.try_slot(Lane::Priority, now) == Slot::Go {
+                pri += 1;
+            }
+        }
+        assert_eq!((pri, sec), (300, 100));
     }
 
     #[test]
