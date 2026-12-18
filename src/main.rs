@@ -64,6 +64,22 @@ fn current_rss_mib() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Return freed glibc arena pages to the OS. The daemon churns huge per-cycle offer
+/// vectors across 115 books; without trimming, glibc retains freed pages and RSS drifts
+/// toward the 16 GB Space ceiling.
+#[cfg(target_env = "gnu")]
+fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_glibc_heap() {}
+
 #[derive(Serialize)]
 struct OnceProofSummary {
     generated_at: String,
@@ -675,6 +691,12 @@ async fn run_cloud_actor_daemon() {
     );
 
     let client = build_http2_client();
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            trim_glibc_heap();
+        }
+    });
     let tracker = Arc::new(Mutex::new(DeltaTracker::default()));
     let store = Arc::new(Mutex::new(LiveFleetStore::default()));
     let (telemetry_tx, _) = tokio::sync::broadcast::channel::<String>(4096);
