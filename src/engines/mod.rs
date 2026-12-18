@@ -52,7 +52,7 @@ pub enum SelectionIdentityMode {
 pub const ENGINE_SELECTION_IDENTITY_REGISTRY: &[(&str, SelectionIdentityMode)] = &[
     ("altenar", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betconstruct", SelectionIdentityMode::VerifiedNativeUpstream),
-    ("betmgm", SelectionIdentityMode::DocumentedLocalComposite),
+    ("betmgm", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betonline", SelectionIdentityMode::DocumentedLocalComposite),
     ("betopenly", SelectionIdentityMode::VerifiedNativeUpstream),
     ("betr_au", SelectionIdentityMode::DocumentedLocalComposite),
@@ -102,7 +102,7 @@ mod tests {
         );
         assert_eq!(
             engine_selection_identity_mode("betmgm"),
-            Some(SelectionIdentityMode::DocumentedLocalComposite)
+            Some(SelectionIdentityMode::VerifiedNativeUpstream)
         );
         assert_eq!(
             engine_selection_identity_mode("hardrock"),
