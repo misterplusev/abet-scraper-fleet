@@ -187,6 +187,7 @@ pub async fn serve_explorer_http(
         let Ok((mut sock, _)) = listener.accept().await else {
             continue;
         };
+        let _ = sock.set_nodelay(true);
         let tr = tracker.clone();
         let st = store.clone();
         let html = index_html.clone();
@@ -211,12 +212,30 @@ pub async fn serve_explorer_http(
                     return;
                 }
                 let mut rx = tx.subscribe();
+                let mut out = String::with_capacity(256 * 1024);
                 loop {
                     match tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv()).await {
                         Ok(Ok(line)) => {
-                            if sock.write_all(line.as_bytes()).await.is_err()
-                                || sock.write_all(b"\n").await.is_err()
-                            {
+                            // One socket write per drained batch (with TCP_NODELAY): two tiny writes per
+                            // frame under Nagle + delayed ACK capped this bus at ~20-25 frames/s.
+                            out.clear();
+                            out.push_str(&line);
+                            out.push('\n');
+                            let mut n = 1usize;
+                            while n < 2048 && out.len() < (2 << 20) {
+                                match rx.try_recv() {
+                                    Ok(l) => {
+                                        out.push_str(&l);
+                                        out.push('\n');
+                                        n += 1;
+                                    }
+                                    Err(broadcast::error::TryRecvError::Lagged(k)) => {
+                                        STREAM_LAGGED_FRAMES.fetch_add(k, Ordering::Relaxed);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if sock.write_all(out.as_bytes()).await.is_err() {
                                 break;
                             }
                         }
