@@ -243,6 +243,13 @@ pub struct DeltaTracker {
     ingest_calls: u64,
 }
 
+fn book_matches(query_book: &str, ev_book: &str) -> bool {
+    if ev_book.eq_ignore_ascii_case(query_book) {
+        return true;
+    }
+    query_book.eq_ignore_ascii_case("betrivers") && ev_book.to_ascii_lowercase().starts_with("betrivers_")
+}
+
 impl DeltaTracker {
     fn intern(&mut self, s: &str) -> Arc<str> {
         if let Some(existing) = self.intern_str.get(s) {
@@ -275,7 +282,16 @@ impl DeltaTracker {
     }
 
     pub fn ingest(&mut self, offers: &[CanonicalOffer]) -> Vec<PriceDelta> {
+        self.ingest_with_opens(offers).0
+    }
+
+    /// Ingests offers and returns `(changed_deltas, initial_opens)`.
+    /// - `changed_deltas`: real price/line/limit moves (streamed live over WS + persisted to Parquet spool).
+    /// - `initial_opens`: first-seen opening prices (persisted to Parquet spool ONLY so even static props
+    ///   retain their true opening timestamp across restarts, without flooding the live WS tape).
+    pub fn ingest_with_opens(&mut self, offers: &[CanonicalOffer]) -> (Vec<PriceDelta>, Vec<PriceDelta>) {
         let mut changed: Vec<PriceDelta> = Vec::new();
+        let mut opens: Vec<PriceDelta> = Vec::new();
         let mut latest_ms: i64 = 0;
 
         for o in offers {
@@ -412,6 +428,31 @@ impl DeltaTracker {
                         ticks,
                     },
                 );
+                self.next_seq += 1;
+                opens.push(PriceDelta {
+                    seq: self.next_seq,
+                    book: o.book.clone(),
+                    sport: o.sport.clone(),
+                    league: o.league.clone(),
+                    event_id: o.event_id_raw.clone(),
+                    event_name: o.event_name.clone(),
+                    market_id: o.market_id_raw.clone(),
+                    market_family: o.canonical_market_family.clone(),
+                    period: o.period.clone(),
+                    selection_id: o.selection_id_raw.clone(),
+                    selection_raw: o.selection_raw.clone(),
+                    subject: o.subject.clone(),
+                    predicate: o.canonical_predicate.clone(),
+                    handicap: o.handicap,
+                    canonical_offer_key: o.canonical_offer_key(),
+                    prev_decimal: None,
+                    new_decimal: o.price_decimal,
+                    new_american: o.price_american,
+                    prev_limit_usd: None,
+                    new_limit_usd: o.limit_usd,
+                    limit_raised_odds_shortened: false,
+                    observed_at_ms: o.observed_at_ms,
+                });
             }
         }
 
@@ -428,7 +469,7 @@ impl DeltaTracker {
                 self.total_compressed_delta_bytes += gz.len();
             }
         }
-        changed
+        (changed, opens)
     }
 
     pub fn events_len(&self) -> usize {
@@ -477,7 +518,7 @@ impl DeltaTracker {
                 .values()
                 .filter(|s| {
                     let ev = &self.events[s.event_idx as usize];
-                    q_book.as_deref().map_or(true, |b| ev.book.eq_ignore_ascii_case(b))
+                    q_book.as_deref().map_or(true, |b| book_matches(b, ev.book.as_ref()))
                         && s.market_id.as_ref() == mid
                         && (s.selection_id.as_ref() == sid || s.selection_raw.eq_ignore_ascii_case(sid))
                         && q_ev_id.map_or(true, |eid| ev.event_id.as_ref() == eid)
@@ -508,7 +549,7 @@ impl DeltaTracker {
             .filter(|s| {
                 let ev = &self.events[s.event_idx as usize];
                 if let Some(ref b) = q_book {
-                    if !ev.book.eq_ignore_ascii_case(b) {
+                    if !book_matches(b, ev.book.as_ref()) {
                         return false;
                     }
                 }

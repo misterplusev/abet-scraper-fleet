@@ -277,18 +277,40 @@ pub async fn serve_explorer_http(
                         let s = st.lock().unwrap();
                         let matched = t.query_series(&query);
                         let q_book = query.book.as_deref().map(|b| b.to_ascii_lowercase());
+                        let matches_q = |k: &str, b: &str| {
+                            k.eq_ignore_ascii_case(b) || (b == "betrivers" && k.to_ascii_lowercase().starts_with("betrivers_"))
+                        };
                         let heartbeat_ms = q_book
                             .as_deref()
-                            .and_then(|b| t.last_heartbeat_ms_by_book.get(b).copied())
+                            .and_then(|b| {
+                                t.last_heartbeat_ms_by_book
+                                    .iter()
+                                    .filter(|(k, _)| matches_q(k, b))
+                                    .map(|(_, &ts)| ts)
+                                    .max()
+                            })
                             .or_else(|| matched.iter().map(|m| m.last_seen_ms).max())
                             .unwrap_or(0);
                         let cycles = q_book
                             .as_deref()
-                            .and_then(|b| s.cycles_by_book.get(b).copied())
+                            .map(|b| {
+                                s.cycles_by_book
+                                    .iter()
+                                    .filter(|(k, _)| matches_q(k, b))
+                                    .map(|(_, &c)| c)
+                                    .max()
+                                    .unwrap_or(0)
+                            })
                             .unwrap_or(0);
                         let book_offers = q_book
                             .as_deref()
-                            .and_then(|b| s.telemetry_by_book.get(b).map(|tel| tel.total_offers))
+                            .map(|b| {
+                                s.telemetry_by_book
+                                    .iter()
+                                    .filter(|(k, _)| matches_q(k, b))
+                                    .map(|(_, tel)| tel.total_offers)
+                                    .sum()
+                            })
                             .unwrap_or(0);
                         serde_json::json!({
                             "ok": true,

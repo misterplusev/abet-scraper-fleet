@@ -868,12 +868,12 @@ async fn run_cloud_actor_daemon() {
             }
         });
     }
-    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(3));
     let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let bc_sem = Arc::new(tokio::sync::Semaphore::new(3));
     for skin in KAMBI_VERIFIED_SKINS {
         let sk = skin.clone();
-        let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
+        let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_az" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
         let sem = kambi_sem.clone();
         spawn_actor!(sk.book_name, c, async {
             let _p = sem.acquire().await.ok();
@@ -915,20 +915,22 @@ fn hub_book_allowed(cfg: &HubPushConfig, slug: &str) -> bool {
     canonical_hub_bookmaker(slug).map_or(false, |bm| cfg.is_allowed(slug, bm))
 }
 
-/// Serializes each delta once; appends it to the lossless spool (when enabled) and the live bus.
+/// Serializes each real price delta once (sending to live WS bus + lossless spool) and appends
+/// first-seen opening snapshots to the lossless spool ONLY so even static props retain their open timestamp.
 fn publish_deltas(
     deltas: &[PriceDelta],
+    opens: &[PriceDelta],
     ttx: &tokio::sync::broadcast::Sender<String>,
     spool: Option<&DeltaSpool>,
 ) {
-    if deltas.is_empty() {
+    if deltas.is_empty() && opens.is_empty() {
         return;
     }
     let live = ttx.receiver_count() > 0;
     if !live && spool.is_none() {
         return;
     }
-    let mut batch: Vec<SpoolLine> = Vec::with_capacity(if spool.is_some() { deltas.len() } else { 0 });
+    let mut batch: Vec<SpoolLine> = Vec::with_capacity(if spool.is_some() { deltas.len() + opens.len() } else { 0 });
     for d in deltas {
         match serde_json::to_string(&delta_to_stream_frame(d)) {
             Ok(line) => {
@@ -949,7 +951,17 @@ fn publish_deltas(
         }
     }
     if let Some(sp) = spool {
-        sp.send(batch);
+        for o in opens {
+            match serde_json::to_string(&delta_to_stream_frame(o)) {
+                Ok(line) => batch.push(SpoolLine { seq: o.seq, line }),
+                Err(_) => {
+                    sp.stats.lost_lines.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if !batch.is_empty() {
+            sp.send(batch);
+        }
     }
 }
 
@@ -962,13 +974,13 @@ fn finish_book_cycle(
     ttx: &tokio::sync::broadcast::Sender<String>,
     spool: Option<&DeltaSpool>,
 ) {
-    let (deltas, book_deltas_total) = {
+    let (deltas, opens, book_deltas_total) = {
         let mut t = tr.lock().unwrap();
-        let d = t.ingest(&res.offers);
+        let (d, o) = t.ingest_with_opens(&res.offers);
         let tot = t.deltas_by_book.get(&res.telemetry.book).copied().unwrap_or(0);
-        (d, tot)
+        (d, o, tot)
     };
-    publish_deltas(&deltas, ttx, spool);
+    publish_deltas(&deltas, &opens, ttx, spool);
     let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
     let bk = res.telemetry.book.clone();
     let offers_len = res.offers.len();
@@ -1024,8 +1036,8 @@ fn finish_lane_cycle(
     ttx: &tokio::sync::broadcast::Sender<String>,
     spool: Option<&DeltaSpool>,
 ) {
-    let deltas = tr.lock().unwrap().ingest(&res.offers);
-    publish_deltas(&deltas, ttx, spool);
+    let (deltas, opens) = tr.lock().unwrap().ingest_with_opens(&res.offers);
+    publish_deltas(&deltas, &opens, ttx, spool);
     let now = Utc::now().timestamp_millis();
     let mut s = st.lock().unwrap();
     s.lane_stats

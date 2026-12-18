@@ -4,7 +4,7 @@
 //! body contains "403 - Not Available" or HTML instead of JSON BEFORE decoding.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
@@ -77,6 +77,33 @@ fn is_masked_kambi_403(bytes: &[u8]) -> bool {
     let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).unwrap_or("");
     let low = head.to_ascii_lowercase();
     low.contains("403 - not available") || low.contains("<html") || low.contains("access denied")
+}
+
+/// Polite Kambi GET with automatic HTTP 429 exponential backoff so shared EU/US Kambi hosts
+/// never suffer zero-offer cycles on BetRivers or Bally Bet.
+async fn kambi_get_bytes(client: &Client, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut backoff_ms = 1200u64;
+    for attempt in 0..3u8 {
+        let resp = client.get(url).send().await?;
+        let status = resp.status();
+        if status.as_u16() == 429 && attempt < 2 {
+            let wait = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| (secs.min(8)) * 1000)
+                .unwrap_or(backoff_ms);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            backoff_ms = (backoff_ms * 2).min(5000);
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()).into());
+        }
+        return Ok(resp.bytes().await?.to_vec());
+    }
+    Err("HTTP 429 after retries".into())
 }
 
 pub fn parse_kambi_betoffers_for_event(
@@ -236,9 +263,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
     let mut sport_slugs: Vec<(String, String)> = Vec::new();
 
     let grp_url = format!("{base}/group.json?lang={}&market={}", skin.lang, skin.market);
-    if let Ok(resp) = client.get(&grp_url).send().await {
-        http_reqs += 1;
-        if let Ok(bs) = resp.bytes().await {
+    match kambi_get_bytes(client, &grp_url).await {
+        Ok(bs) => {
+            http_reqs += 1;
             raw_bytes += bs.len();
             if is_masked_kambi_403(&bs) {
                 masked_geo = true;
@@ -255,8 +282,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 }
             }
         }
-    } else {
-        errors += 1;
+        Err(_) => {
+            errors += 1;
+        }
     }
 
     let results: Vec<_> = stream::iter(sport_slugs)
@@ -267,12 +295,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
             let market = skin.market;
             let lang = skin.lang;
             async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
                 let url = format!("{base}/listView/{term}/all/all/all/matches.json?lang={lang}&market={market}&useCombined=true&useCombinedLive=true");
-                let resp = client.get(&url).send().await?;
-                if !resp.status().is_success() {
-                    return Err(format!("HTTP {}", resp.status().as_u16()).into());
-                }
-                let bs = resp.bytes().await?;
+                let bs = kambi_get_bytes(&client, &url).await?;
                 if is_masked_kambi_403(&bs) {
                     return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len(), true));
                 }
@@ -281,7 +306,7 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 Ok((offs, bs.len(), false))
             }
         })
-        .buffer_unordered(4)
+        .buffer_unordered(2)
         .collect()
         .await;
 
@@ -322,12 +347,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 let market = skin.market;
                 let lang = skin.lang;
                 async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                     let url = format!("{base}/listView/{term}/all/all/all/competitions.json?lang={lang}&market={market}");
-                    let resp = client.get(&url).send().await?;
-                    if !resp.status().is_success() {
-                        return Err(format!("HTTP {}", resp.status().as_u16()).into());
-                    }
-                    let bs = resp.bytes().await?;
+                    let bs = kambi_get_bytes(&client, &url).await?;
                     if is_masked_kambi_403(&bs) {
                         return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len()));
                     }
@@ -336,7 +358,7 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                     Ok((offs, bs.len()))
                 }
             })
-            .buffer_unordered(4)
+            .buffer_unordered(2)
             .collect()
             .await;
 
@@ -384,12 +406,9 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                 let market = skin.market;
                 let lang = skin.lang;
                 async move {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
                     let url = format!("{base}/betoffer/event/{eid}.json?lang={lang}&market={market}&includeParticipants=true");
-                    let resp = client.get(&url).send().await?;
-                    if !resp.status().is_success() {
-                        return Err(format!("HTTP {}", resp.status().as_u16()).into());
-                    }
-                    let bs = resp.bytes().await?;
+                    let bs = kambi_get_bytes(&client, &url).await?;
                     if is_masked_kambi_403(&bs) {
                         return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Vec::new(), bs.len()));
                     }
@@ -404,7 +423,7 @@ pub async fn scrape_kambi_skin(client: &Client, skin: &KambiSkin, max_deep_event
                     Ok((offs, bs.len()))
                 }
             })
-            .buffer_unordered(4)
+            .buffer_unordered(2)
             .collect()
             .await;
 
