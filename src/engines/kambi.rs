@@ -96,10 +96,18 @@ async fn kambi_get_json(client: &Client, url: &str, lane: Lane) -> Result<(usize
         gate.on_block(status, retry_after);
         return Err(format!("HTTP {status}"));
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
     let bytes = resp.bytes().await.map_err(short_reqwest_err)?;
+    if !(200..300).contains(&status) {
+        // group.json can answer 410 with the full sport list in the body; that content is used as sent.
+        let usable = status == 410 && serde_json::from_slice::<Value>(&bytes).map_or(false, |v| v.pointer("/group/groups").is_some());
+        if !usable {
+            if matches!(status, 401 | 403 | 410) {
+                gate.on_refused(status);
+            }
+            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(60)]).chars().filter(|c| !c.is_control()).collect();
+            return Err(format!("HTTP {status} ({} bytes: {head})", bytes.len()));
+        }
+    }
     gate.on_ok();
     if is_masked_kambi_403(&bytes) {
         return Ok((bytes.len(), KambiBody::GeoBlocked));
@@ -262,6 +270,13 @@ const KAMBI_FUTURES_SPORTS: &[(&str, &str)] = &[
 /// `KambiPlan::tail_s`, or on `live_s` while they have a live event.
 const KAMBI_MAJOR_SPORTS: &[&str] =
     &["american_football", "basketball", "ice_hockey", "baseball", "football", "tennis", "ufc_mma"];
+
+/// `termKey`s that group.json lists (2026-12-18), for when the list itself is unavailable.
+const KAMBI_KNOWN_SPORTS: &[&str] = &[
+    "american_football", "basketball", "ice_hockey", "baseball", "football", "tennis", "ufc_mma", "golf", "boxing",
+    "cricket", "darts", "esports", "handball", "rugby_league", "rugby_union", "snooker", "table_tennis", "volleyball",
+    "winter_sports", "floorball", "lacrosse", "australian_rules", "cycling", "formula_1", "motorsports",
+];
 
 /// US skins that get the fast lane.
 pub fn kambi_lane(book: &str) -> Lane {
@@ -458,10 +473,18 @@ pub async fn scrape_kambi_skin(
                     state.groups_at = Some(Instant::now());
                 }
             }
-            Err(e) => fail(&mut errors, "group.json", &e),
+            Err(e) => {
+                fail(&mut errors, "group.json", &e);
+                if state.groups_at.is_none() && state.segs.is_empty() {
+                    // No list yet: the sport pages can be read without it. Retried next cycle.
+                    let known: Vec<(String, String)> =
+                        KAMBI_KNOWN_SPORTS.iter().map(|t| (t.to_string(), t.replace('_', " "))).collect();
+                    state.set_sports(&known);
+                }
+            }
         }
     }
-    if max_deep_events > 0 && state.groups_at.is_some() {
+    if max_deep_events > 0 && !state.segs.is_empty() {
         for (term, name) in KAMBI_FUTURES_SPORTS {
             state.segs.entry(format!("f:{term}")).or_insert_with(|| Segment::new(SegKind::Futures, term, name));
         }
@@ -535,7 +558,7 @@ pub async fn scrape_kambi_skin(
                     fail(&mut errors, &term, "geo-blocked page");
                 }
                 // A finished event's page is gone: drop its offers, it is not a failure.
-                Err(e) if e == "HTTP 404" && key.starts_with("z:") => {
+                Err(e) if e.starts_with("HTTP 404") && key.starts_with("z:") => {
                     http_reqs += 1;
                     if let Some(seg) = state.segs.get_mut(&key) {
                         seg.offers.clear();
