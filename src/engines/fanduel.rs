@@ -9,7 +9,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::engines::{BookCycleResult, BookTelemetry};
+use crate::engines::{note_error, short_reqwest_err, BookCycleResult, BookTelemetry};
 use crate::rosetta::{
     canonical_event_key, classify_market_family, decimal_to_american, json_id_str, norm_sport,
     norm_team, norm_text, parse_discrete_predicate, split_matchup, CanonicalOffer,
@@ -33,6 +33,27 @@ fn fd_deep_sem() -> &'static tokio::sync::Semaphore {
             .unwrap_or(8);
         tokio::sync::Semaphore::new(n)
     })
+}
+
+/// Tier-0 board GET. All ~22 board pages share one HTTP/2 connection, so one dropped connection fails them
+/// all at once (seen as "21 errors" cycles); such a page is fetched once more on a fresh connection.
+/// HTTP status errors are not retried. The normal path is unchanged.
+async fn fd_board_get(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        match client.get(url).send().await {
+            Ok(resp) if !resp.status().is_success() => return Err(format!("HTTP {}", resp.status().as_u16())),
+            Ok(resp) => match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = short_reqwest_err(e),
+            },
+            Err(e) => last_err = short_reqwest_err(e),
+        }
+    }
+    Err(last_err)
 }
 
 /// Deep-lane GET + JSON parse under the per-host semaphore, with exactly one retry after 400 ms
@@ -356,10 +377,9 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
         .map(|(url, sp)| {
             let client = client.clone();
             async move {
-                let resp = client.get(&url).send().await?;
-                let bytes = resp.bytes().await?;
+                let bytes = fd_board_get(&client, &url).await?;
                 let raw_len = bytes.len();
-                let val: Value = serde_json::from_slice(&bytes)?;
+                let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("json: {e}"))?;
                 let att = val.get("attachments").cloned().unwrap_or(Value::Null);
                 let offs = parse_attachments(&att, &sp, observed_ms);
                 let mut matchups: Vec<(u8, String, String)> = Vec::new();
@@ -396,7 +416,7 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                         }
                     }
                 }
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sp, offs, matchups, raw_len))
+                Ok::<_, String>((sp, offs, matchups, raw_len))
             }
         })
         .buffer_unordered(16)
@@ -425,7 +445,10 @@ pub async fn scrape_fanduel(client: &Client, max_deep_events: usize) -> BookCycl
                 }
                 matchups.extend(mlist);
             }
-            Err(_) => errors += 1,
+            Err(e) => {
+                errors += 1;
+                note_error("fanduel", &format!("board: {e}"));
+            }
         }
     }
 

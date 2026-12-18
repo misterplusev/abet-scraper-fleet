@@ -18,7 +18,7 @@ use chrono::Utc;
 use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-use crate::delta::{delta_to_stream_frame, BookHeartbeat, DeltaTracker, PriceDelta};
+use crate::delta::{delta_to_stream_frame, open_frame_json, parse_known_contracts, BookHeartbeat, DeltaTracker, PriceDelta};
 use crate::delta_spool::{DeltaSpool, SpoolLine};
 use crate::explorer_server::{serve_explorer_http, LiveFleetStore};
 use crate::explorer_ui::{build_explorer_snapshot, render_explorer_html};
@@ -41,7 +41,8 @@ use crate::engines::{
     gemini::scrape_gemini,
     hardrock::scrape_hardrock,
     kalshi::scrape_kalshi,
-    kambi::{scrape_kambi_skin, KAMBI_VERIFIED_SKINS},
+    kambi::{kambi_lane, scrape_kambi_skin, KambiPlan, KambiSkinState, KAMBI_VERIFIED_SKINS},
+    kambi_gate::{kambi_gate, Lane},
     lowvig::scrape_lowvig,
     manifold::scrape_manifold,
     matchbook::scrape_matchbook,
@@ -186,7 +187,7 @@ async fn run_all_books_once(client: &reqwest::Client, fd_deep_events: usize) -> 
         let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_pa") { 8 } else { 0 };
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            scrape_kambi_skin(&c, &sk, deep_n).await
+            scrape_kambi_skin(&c, &sk, deep_n, &KambiPlan::FULL, &mut KambiSkinState::default()).await
         }));
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
@@ -468,8 +469,9 @@ async fn cmd_soak(secs: u64, out_dir: PathBuf) {
         let st = stats.clone();
         let sk = skin.clone();
         handles.push(tokio::spawn(async move {
+            let mut state = KambiSkinState::default();
             while Instant::now() < deadline {
-                let res = scrape_kambi_skin(&c, &sk, 0).await;
+                let res = scrape_kambi_skin(&c, &sk, 0, &KambiPlan::FULL, &mut state).await;
                 tr.lock().unwrap().ingest(&res.offers);
                 st.lock().unwrap().entry(res.telemetry.book).or_default().push((res.telemetry.cycle_ms, res.offers.len()));
             }
@@ -685,6 +687,14 @@ async fn run_cloud_actor_daemon() {
     // Live view bus only (WebSocket tape); the archive is fed by the lossless spool below.
     let (telemetry_tx, _) = tokio::sync::broadcast::channel::<String>(16384);
     let spool = DeltaSpool::from_env();
+    if let Some(sp) = spool.as_ref() {
+        // Contracts already archived today (written by Space #3's archiver just before this process starts).
+        if let Ok(bytes) = std::fs::read(sp.dir.join("known_contracts.bin")) {
+            let known = parse_known_contracts(&bytes);
+            println!("[abet-scraper-fleet] {} contracts already archived today", known.len());
+            tracker.lock().unwrap().known_contracts = known;
+        }
+    }
     println!(
         "[abet-scraper-fleet] malloc_arena_max={arena_max} delta_spool={}",
         spool.as_ref().map(|s| s.dir.display().to_string()).unwrap_or_else(|| "off".to_string())
@@ -790,7 +800,8 @@ async fn run_cloud_actor_daemon() {
     //     event list; reported under `/health` `lanes["fanduel:deep"]`.
     spawn_actor!("fanduel", c, scrape_fanduel(&c, 0));
     if enabled_book("fanduel") && fanduel_deep_events > 0 {
-        let c_deep = client.clone();
+        // Own client = own HTTP/2 connection: a reset caused by the deep crawl cannot fail Tier-0 pages.
+        let c_deep = build_http2_client();
         let tr = tracker.clone();
         let st = store.clone();
         let ttx = telemetry_tx.clone();
@@ -868,16 +879,56 @@ async fn run_cloud_actor_daemon() {
             }
         });
     }
-    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(3));
     let altenar_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let bc_sem = Arc::new(tokio::sync::Semaphore::new(3));
+    // Kambi: every request goes through one process-wide pacer (`kambi_gate`).
+    //  - betrivers_az / betrivers_pa / ballybet: priority lane, a new cycle every 12 s;
+    //  - the other 33 skins: staggered start, 3 at a time, 45-60 s (jittered) between cycles.
+    let kambi_sem = Arc::new(tokio::sync::Semaphore::new(3));
+    let mut secondary_started = 0u64;
     for skin in KAMBI_VERIFIED_SKINS {
+        if !enabled_book(skin.book_name) {
+            continue;
+        }
         let sk = skin.clone();
-        let deep_n = if matches!(sk.book_name, "ballybet" | "betrivers_az" | "betrivers_pa" | "betparx_pa" | "betuk") { 12 } else { 0 };
+        let priority = kambi_lane(sk.book_name) == Lane::Priority;
+        let deep_n = if priority || matches!(sk.book_name, "betparx_pa" | "betuk") { 12 } else { 0 };
+        let start_after = if priority {
+            Duration::ZERO
+        } else {
+            secondary_started += 1;
+            Duration::from_secs(20 + secondary_started * 4)
+        };
+        let c = client.clone();
+        let tr = tracker.clone();
+        let st = store.clone();
+        let hub_tx = hub_cfg
+            .as_ref()
+            .filter(|cfg| hub_book_allowed(cfg, sk.book_name))
+            .map(|cfg| spawn_hub_pusher(client.clone(), cfg.clone()));
+        let ttx = telemetry_tx.clone();
+        let sp = spool.clone();
         let sem = kambi_sem.clone();
-        spawn_actor!(sk.book_name, c, async {
-            let _p = sem.acquire().await.ok();
-            scrape_kambi_skin(&c, &sk, deep_n).await
+        tokio::spawn(async move {
+            let plan = KambiPlan::for_book(sk.book_name);
+            let mut state = KambiSkinState::default();
+            tokio::time::sleep(start_after).await;
+            loop {
+                let permit = if priority { None } else { sem.acquire().await.ok() };
+                kambi_gate().wait_ready().await;
+                let began = Instant::now();
+                let res = scrape_kambi_skin(&c, &sk, deep_n, &plan, &mut state).await;
+                drop(permit);
+                finish_book_cycle(res, &tr, &st, hub_tx.as_ref(), &ttx, sp.as_ref());
+                if priority {
+                    // Never back-to-back: at least 3 s between cycles even when one ran long.
+                    let rest = Duration::from_secs(12).saturating_sub(began.elapsed());
+                    tokio::time::sleep(rest.max(Duration::from_secs(3))).await;
+                } else {
+                    let jitter_ms = u64::from(Utc::now().timestamp_subsec_nanos()) % 15_000;
+                    tokio::time::sleep(Duration::from_millis(45_000 + jitter_ms)).await;
+                }
+            }
         });
     }
     for brand in ALTENAR_VERIFIED_BRANDS {
@@ -919,7 +970,8 @@ fn hub_book_allowed(cfg: &HubPushConfig, slug: &str) -> bool {
 /// first-seen opening snapshots to the lossless spool ONLY so even static props retain their open timestamp.
 fn publish_deltas(
     deltas: &[PriceDelta],
-    opens: &[PriceDelta],
+    opens: &[(u64, u32)],
+    offers: &[CanonicalOffer],
     ttx: &tokio::sync::broadcast::Sender<String>,
     spool: Option<&DeltaSpool>,
 ) {
@@ -951,9 +1003,9 @@ fn publish_deltas(
         }
     }
     if let Some(sp) = spool {
-        for o in opens {
-            match serde_json::to_string(&delta_to_stream_frame(o)) {
-                Ok(line) => batch.push(SpoolLine { seq: o.seq, line }),
+        for &(seq, idx) in opens {
+            match open_frame_json(&offers[idx as usize], seq) {
+                Ok(line) => batch.push(SpoolLine { seq, line }),
                 Err(_) => {
                     sp.stats.lost_lines.fetch_add(1, Ordering::Relaxed);
                 }
@@ -980,7 +1032,7 @@ fn finish_book_cycle(
         let tot = t.deltas_by_book.get(&res.telemetry.book).copied().unwrap_or(0);
         (d, o, tot)
     };
-    publish_deltas(&deltas, &opens, ttx, spool);
+    publish_deltas(&deltas, &opens, &res.offers, ttx, spool);
     let sweep_ok = res.telemetry.errors_count == 0 && !res.offers.is_empty();
     let bk = res.telemetry.book.clone();
     let offers_len = res.offers.len();
@@ -1037,7 +1089,7 @@ fn finish_lane_cycle(
     spool: Option<&DeltaSpool>,
 ) {
     let (deltas, opens) = tr.lock().unwrap().ingest_with_opens(&res.offers);
-    publish_deltas(&deltas, &opens, ttx, spool);
+    publish_deltas(&deltas, &opens, &res.offers, ttx, spool);
     let now = Utc::now().timestamp_millis();
     let mut s = st.lock().unwrap();
     s.lane_stats
