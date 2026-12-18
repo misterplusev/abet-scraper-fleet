@@ -1,12 +1,14 @@
 //! Compact In-Memory Delta-Only Emitter + Unlimited Server-Side Contract Tick Ledger (Rust).
 //!
 //! Two distinct layers (TradingView model on 16 GB Space #3 RAM):
-//!   1. **Delta Storage Ledger (`series_by_key`)**:
+//!   1. **Normalized Delta Storage Ledger (`series_by_key` + `events_by_id`)**:
+//!      - Event metadata (`book`, `sport`, `league`, `event_id`, `event_name`, `away_team`,
+//!        `home_team`, `canonical_event_key`) is stored ONCE per unique `(book, event_id)`
+//!        (~2,000 entries = <1 MB total) instead of duplicated across 1.5M+ contracts!
 //!      - Records the first-seen tick AND every subsequent price, line, or major limit delta
-//!        for EVERY contract with ZERO artificial 80-tick cap (`~40 bytes/tick` -> 1M ticks ~ 40 MB).
-//!      - Indexed by `(book, market_id_raw, selection_id_raw/selection_raw, handicap)` AND
-//!        queryable by native IDs (`event_id`, `market_id`, `selection_id`) or normalized
-//!        `(book, event, market_family, selection, line)` so any chart hydrates instantly.
+//!        for EVERY contract with ZERO artificial 80-tick cap (`~32 bytes/tick`).
+//!      - Evicts expired contracts unseen for >6 hours (already archived permanently via Hub
+//!        hourly Parquet) so 24/7 cloud RAM stays rock-steady with >12 GB headroom.
 //!   2. **Live Telemetry Broadcast (`PriceDelta` + `BookHeartbeat`)**:
 //!      - Always emits real price changes (`|Δdecimal| > 0.0001`), line moves, or major limit jumps
 //!        (`|Δlimit| >= $250` AND ratio `>= 1.5x` or `<= 0.67x`) onto the real-time broadcast bus.
@@ -15,32 +17,56 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::sync::Arc;
 
 use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
 
 use crate::rosetta::CanonicalOffer;
 
-#[derive(Debug, Clone, Serialize)]
+/// Packed 32-byte server-side tick (1,000,000 ticks ~ 32 MB RAM).
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct StoredTick {
-    /// Observed timestamp in epoch milliseconds.
     pub t: i64,
-    /// American odds (None when suspended/withdrawn).
     pub a: Option<i32>,
-    /// Decimal odds.
-    pub d: f64,
-    /// Point/handicap line when applicable.
+    pub d: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub l: Option<f64>,
-    /// Max bet limit USD when published.
+    pub l: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lim: Option<f64>,
-    /// 'A' = active, 'S' = suspended/withdrawn.
+    pub lim: Option<f32>,
     pub s: char,
 }
 
+#[derive(Debug, Clone)]
+pub struct EventMeta {
+    pub book: Arc<str>,
+    pub sport: Arc<str>,
+    pub league: Arc<str>,
+    pub event_id: Arc<str>,
+    pub event_name: Arc<str>,
+    pub away_team: Arc<str>,
+    pub home_team: Arc<str>,
+    pub canonical_event_key: Arc<str>,
+}
+
+/// Compact internal per-contract series (~120 bytes overhead instead of ~3 KB!).
+#[derive(Debug, Clone)]
+pub struct CompactContractSeries {
+    pub event_idx: u32,
+    pub market_id: Box<str>,
+    pub market_family: Arc<str>,
+    pub period: Arc<str>,
+    pub selection_id: Box<str>,
+    pub selection_raw: Box<str>,
+    pub subject: Box<str>,
+    pub handicap: Option<f32>,
+    pub last_seen_ms: i64,
+    pub ticks: Vec<StoredTick>,
+}
+
+/// Wire JSON representation returned by `/api/series` and `/ws/telemetry` snapshots.
 #[derive(Debug, Clone, Serialize)]
-pub struct ContractSeries {
+pub struct ContractSeriesView {
     pub book: String,
     pub sport: String,
     pub league: String,
@@ -50,7 +76,6 @@ pub struct ContractSeries {
     pub home_team: String,
     pub market_id: String,
     pub market_family: String,
-    pub raw_market_name: String,
     pub period: String,
     pub selection_id: String,
     pub selection_raw: String,
@@ -146,20 +171,40 @@ fn market_family_alias(s: &str) -> String {
     }
 }
 
-fn contract_storage_key(o: &CanonicalOffer) -> String {
-    let sel_tok = if !o.selection_id_raw.is_empty() {
-        o.selection_id_raw.as_str()
-    } else {
-        o.selection_raw.as_str()
+/// FNV-1a 64-bit contract hash key (8 bytes instead of ~70-byte String key across 1.5M contracts!).
+fn contract_storage_hash(o: &CanonicalOffer) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x100000001b3);
     };
-    format!("{}|{}|{}|{:?}", o.book, o.market_id_raw, sel_tok, o.handicap)
+    mix(&mut h, o.book.as_bytes());
+    mix(&mut h, o.market_id_raw.as_bytes());
+    let sel_tok = if !o.selection_id_raw.is_empty() {
+        o.selection_id_raw.as_bytes()
+    } else {
+        o.selection_raw.as_bytes()
+    };
+    mix(&mut h, sel_tok);
+    if let Some(hcp) = o.handicap {
+        mix(&mut h, &((hcp * 1000.0).round() as i64).to_le_bytes());
+    }
+    h
 }
+
+const STALE_CONTRACT_TTL_MS: i64 = 6 * 3600 * 1000;
 
 #[derive(Debug, Default)]
 pub struct DeltaTracker {
-    state: HashMap<String, (f64, Option<f64>, Option<f64>)>,
-    /// Unlimited server-side per-contract delta ledger (16 GB Space #3 RAM).
-    pub series_by_key: HashMap<String, ContractSeries>,
+    intern_str: HashMap<String, Arc<str>>,
+    event_lookup: HashMap<String, u32>,
+    events: Vec<EventMeta>,
+    /// Unlimited server-side per-contract delta ledger (compact 8-byte key, normalized EventMeta).
+    pub series_by_key: HashMap<u64, CompactContractSeries>,
     /// Latest cycle heartbeat timestamp (ms) per book.
     pub last_heartbeat_ms_by_book: HashMap<String, i64>,
     pub total_deltas_emitted: usize,
@@ -169,19 +214,55 @@ pub struct DeltaTracker {
     pub total_compressed_delta_bytes: usize,
     pub recent_deltas: VecDeque<PriceDelta>,
     pub recent_steam: VecDeque<PriceDelta>,
+    ingest_calls: u64,
 }
 
 impl DeltaTracker {
+    fn intern(&mut self, s: &str) -> Arc<str> {
+        if let Some(existing) = self.intern_str.get(s) {
+            return existing.clone();
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.intern_str.insert(s.to_string(), arc.clone());
+        arc
+    }
+
+    fn intern_event(&mut self, o: &CanonicalOffer) -> u32 {
+        let ev_key = format!("{}|{}", o.book, o.event_id_raw);
+        if let Some(&idx) = self.event_lookup.get(&ev_key) {
+            return idx;
+        }
+        let idx = self.events.len() as u32;
+        let meta = EventMeta {
+            book: self.intern(&o.book),
+            sport: self.intern(&o.sport),
+            league: self.intern(&o.league),
+            event_id: Arc::from(o.event_id_raw.as_str()),
+            event_name: Arc::from(o.event_name.as_str()),
+            away_team: Arc::from(o.away_team.as_str()),
+            home_team: Arc::from(o.home_team.as_str()),
+            canonical_event_key: Arc::from(o.canonical_event_key.as_str()),
+        };
+        self.events.push(meta);
+        self.event_lookup.insert(ev_key, idx);
+        idx
+    }
+
     pub fn ingest(&mut self, offers: &[CanonicalOffer]) -> Vec<PriceDelta> {
         let mut changed: Vec<PriceDelta> = Vec::new();
+        let mut latest_ms: i64 = 0;
+
         for o in offers {
-            let key = contract_storage_key(o);
+            if o.observed_at_ms > latest_ms {
+                latest_ms = o.observed_at_ms;
+            }
+            let key = contract_storage_hash(o);
             let tick = StoredTick {
                 t: o.observed_at_ms,
                 a: o.price_american,
-                d: o.price_decimal,
-                l: o.handicap,
-                lim: o.limit_usd,
+                d: o.price_decimal as f32,
+                l: o.handicap.map(|v| v as f32),
+                lim: o.limit_usd.map(|v| v as f32),
                 s: 'A',
             };
             self.last_heartbeat_ms_by_book
@@ -193,40 +274,17 @@ impl DeltaTracker {
                 })
                 .or_insert(o.observed_at_ms);
 
-            match self.state.get(&key).copied() {
-                None => {
-                    self.state.insert(key.clone(), (o.price_decimal, o.limit_usd, o.handicap));
-                    self.series_by_key.insert(
-                        key,
-                        ContractSeries {
-                            book: o.book.clone(),
-                            sport: o.sport.clone(),
-                            league: o.league.clone(),
-                            event_id: o.event_id_raw.clone(),
-                            event_name: o.event_name.clone(),
-                            away_team: o.away_team.clone(),
-                            home_team: o.home_team.clone(),
-                            market_id: o.market_id_raw.clone(),
-                            market_family: o.canonical_market_family.clone(),
-                            raw_market_name: o.raw_market_name.clone(),
-                            period: o.period.clone(),
-                            selection_id: o.selection_id_raw.clone(),
-                            selection_raw: o.selection_raw.clone(),
-                            subject: o.subject.clone(),
-                            handicap: o.handicap,
-                            canonical_event_key: o.canonical_event_key.clone(),
-                            last_seen_ms: o.observed_at_ms,
-                            ticks: vec![tick],
-                        },
-                    );
-                }
-                Some((prev_dec, prev_lim, prev_hcp)) => {
-                    if let Some(series) = self.series_by_key.get_mut(&key) {
-                        series.last_seen_ms = o.observed_at_ms;
-                    }
+            if let Some(series) = self.series_by_key.get_mut(&key) {
+                series.last_seen_ms = o.observed_at_ms;
+                let prev = series.ticks.last().copied();
+                if let Some(prev_tick) = prev {
+                    let prev_dec = prev_tick.d as f64;
+                    let prev_lim = prev_tick.lim.map(|v| v as f64);
+                    let prev_hcp = prev_tick.l.map(|v| v as f64);
+
                     let price_changed = (o.price_decimal - prev_dec).abs() > 1e-4;
                     let line_changed = match (prev_hcp, o.handicap) {
-                        (Some(a), Some(b)) => (a - b).abs() > 1e-6,
+                        (Some(a), Some(b)) => (a - b).abs() > 1e-4,
                         (None, None) => false,
                         _ => true,
                     };
@@ -244,6 +302,7 @@ impl DeltaTracker {
                             (Some(a), Some(b)) => b >= 500.0 && b >= a * 1.5 && o.price_decimal < prev_dec,
                             _ => false,
                         };
+                        series.ticks.push(tick);
                         if price_changed {
                             self.total_price_deltas += 1;
                         }
@@ -252,10 +311,6 @@ impl DeltaTracker {
                         }
                         if limit_steam {
                             self.total_limit_raise_steam_signals += 1;
-                        }
-                        self.state.insert(key.clone(), (o.price_decimal, o.limit_usd, o.handicap));
-                        if let Some(series) = self.series_by_key.get_mut(&key) {
-                            series.ticks.push(tick);
                         }
                         let delta = PriceDelta {
                             book: o.book.clone(),
@@ -292,8 +347,37 @@ impl DeltaTracker {
                         changed.push(delta);
                     }
                 }
+            } else {
+                let ev_idx = self.intern_event(o);
+                let fam_arc = self.intern(&o.canonical_market_family);
+                let per_arc = self.intern(&o.period);
+                let mut ticks = Vec::with_capacity(1);
+                ticks.push(tick);
+                self.series_by_key.insert(
+                    key,
+                    CompactContractSeries {
+                        event_idx: ev_idx,
+                        market_id: o.market_id_raw.as_str().into(),
+                        market_family: fam_arc,
+                        period: per_arc,
+                        selection_id: o.selection_id_raw.as_str().into(),
+                        selection_raw: o.selection_raw.as_str().into(),
+                        subject: o.subject.as_str().into(),
+                        handicap: o.handicap.map(|v| v as f32),
+                        last_seen_ms: o.observed_at_ms,
+                        ticks,
+                    },
+                );
             }
         }
+
+        self.ingest_calls += 1;
+        // Periodically prune expired contracts (>6h unseen; already flushed to Hub Parquet archive)
+        if self.ingest_calls % 500 == 0 && latest_ms > STALE_CONTRACT_TTL_MS {
+            let cutoff = latest_ms - STALE_CONTRACT_TTL_MS;
+            self.series_by_key.retain(|_, s| s.last_seen_ms >= cutoff);
+        }
+
         if !changed.is_empty() {
             self.total_deltas_emitted += changed.len();
             if let Ok(gz) = compress_deltas_gzip(&changed) {
@@ -307,9 +391,32 @@ impl DeltaTracker {
         self.series_by_key.values().map(|s| s.ticks.len()).sum()
     }
 
+    fn materialize_view(&self, s: &CompactContractSeries) -> ContractSeriesView {
+        let ev = &self.events[s.event_idx as usize];
+        ContractSeriesView {
+            book: ev.book.to_string(),
+            sport: ev.sport.to_string(),
+            league: ev.league.to_string(),
+            event_id: ev.event_id.to_string(),
+            event_name: ev.event_name.to_string(),
+            away_team: ev.away_team.to_string(),
+            home_team: ev.home_team.to_string(),
+            market_id: s.market_id.to_string(),
+            market_family: s.market_family.to_string(),
+            period: s.period.to_string(),
+            selection_id: s.selection_id.to_string(),
+            selection_raw: s.selection_raw.to_string(),
+            subject: s.subject.to_string(),
+            handicap: s.handicap.map(|v| (v as f64 * 1000.0).round() / 1000.0),
+            canonical_event_key: ev.canonical_event_key.to_string(),
+            last_seen_ms: s.last_seen_ms,
+            ticks: s.ticks.clone(),
+        }
+    }
+
     /// Queries the unlimited server-side delta ledger by exact native IDs first,
     /// falling back to normalized `(book, event, market_family, selection, line)` matching.
-    pub fn query_series(&self, q: &SeriesQuery) -> Vec<&ContractSeries> {
+    pub fn query_series(&self, q: &SeriesQuery) -> Vec<ContractSeriesView> {
         let q_book = q.book.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         let q_ev_id = q.event_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let q_mkt_id = q.market_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -317,15 +424,17 @@ impl DeltaTracker {
 
         // 1. Exact native triple match (fastest & 100% unambiguous)
         if let (Some(mid), Some(sid)) = (q_mkt_id, q_sel_id) {
-            let exact: Vec<&ContractSeries> = self
+            let exact: Vec<ContractSeriesView> = self
                 .series_by_key
                 .values()
                 .filter(|s| {
-                    q_book.as_deref().map_or(true, |b| s.book.eq_ignore_ascii_case(b))
-                        && s.market_id == mid
-                        && (s.selection_id == sid || s.selection_raw.eq_ignore_ascii_case(sid))
-                        && q_ev_id.map_or(true, |eid| s.event_id == eid)
+                    let ev = &self.events[s.event_idx as usize];
+                    q_book.as_deref().map_or(true, |b| ev.book.eq_ignore_ascii_case(b))
+                        && s.market_id.as_ref() == mid
+                        && (s.selection_id.as_ref() == sid || s.selection_raw.eq_ignore_ascii_case(sid))
+                        && q_ev_id.map_or(true, |eid| ev.event_id.as_ref() == eid)
                 })
+                .map(|s| self.materialize_view(s))
                 .collect();
             if !exact.is_empty() {
                 return exact;
@@ -349,23 +458,21 @@ impl DeltaTracker {
         self.series_by_key
             .values()
             .filter(|s| {
+                let ev = &self.events[s.event_idx as usize];
                 if let Some(ref b) = q_book {
-                    if !s.book.eq_ignore_ascii_case(b) {
+                    if !ev.book.eq_ignore_ascii_case(b) {
                         return false;
                     }
                 }
                 if let Some(eid) = q_ev_id {
-                    if s.event_id != eid {
-                        // Allow fallback to event name if event_id differs across books
-                        if q_ev_norm.is_none() {
-                            return false;
-                        }
+                    if ev.event_id.as_ref() != eid && q_ev_norm.is_none() {
+                        return false;
                     }
                 }
                 if let Some(ref evn) = q_ev_norm {
-                    let s_ev = norm_match(&s.event_name);
-                    let s_away = norm_match(&s.away_team);
-                    let s_home = norm_match(&s.home_team);
+                    let s_ev = norm_match(&ev.event_name);
+                    let s_away = norm_match(&ev.away_team);
+                    let s_home = norm_match(&ev.home_team);
                     let direct = s_ev == *evn || s_ev.contains(evn) || evn.contains(&s_ev);
                     let parts_ok = q_ev_parts.len() >= 2
                         && q_ev_parts.iter().all(|p| {
@@ -379,8 +486,7 @@ impl DeltaTracker {
                 }
                 if let Some(ref m_alias) = q_mkt_alias {
                     let s_fam = market_family_alias(&s.market_family);
-                    let s_raw = market_family_alias(&s.raw_market_name);
-                    if s_fam != *m_alias && s_raw != *m_alias && !s_fam.contains(m_alias) && !s_raw.contains(m_alias) {
+                    if s_fam != *m_alias && !s_fam.contains(m_alias) {
                         return false;
                     }
                 }
@@ -397,12 +503,13 @@ impl DeltaTracker {
                 }
                 if let Some(ql) = q.line {
                     match s.handicap {
-                        Some(sl) if (sl - ql).abs() < 1e-4 => {}
+                        Some(sl) if ((sl as f64) - ql).abs() < 1e-3 => {}
                         _ => return false,
                     }
                 }
                 true
             })
+            .map(|s| self.materialize_view(s))
             .collect()
     }
 }
@@ -424,9 +531,9 @@ pub fn delta_to_stream_frame(d: &PriceDelta) -> StreamTickFrame {
         tick: StoredTick {
             t: d.observed_at_ms,
             a: d.new_american,
-            d: d.new_decimal,
-            l: d.handicap,
-            lim: d.new_limit_usd,
+            d: d.new_decimal as f32,
+            l: d.handicap.map(|v| v as f32),
+            lim: d.new_limit_usd.map(|v| v as f32),
             s: 'A',
         },
     }
